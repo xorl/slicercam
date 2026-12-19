@@ -52,6 +52,9 @@ pub struct Model {
     pub dxf: Option<Dxf>,
     /// The stock and fixtures, when the file holds a whole setup.
     pub setup: Option<FileSetup>,
+    /// The part's round holes and countersinks, in the file's frame as `raw`.
+    pub holes: Vec<cam::Hole>,
+    pub cones: Vec<cam::Cone>,
 }
 
 /// A file modelled as a whole setup: a box of stock with the part inside it, and around it what
@@ -59,8 +62,8 @@ pub struct Model {
 pub struct FileSetup {
     /// Stock corners, in the file's frame.
     pub stock: ([f64; 3], [f64; 3]),
-    /// Everything else, in the work frame (stock front-left corner, top at Z0).
-    pub fixtures: Vec<Tri>,
+    /// Everything else, seated where the file has the stock.
+    pub holder: Holder,
     /// Which body went where, for the user to check.
     pub roles: String,
 }
@@ -85,33 +88,32 @@ fn volume(tris: &[Tri]) -> f64 {
 /// Sorts a file's bodies: the stock is a box holding another body; the bodies inside it are the
 /// part; the rest hold it. None when no body is such a box: then it is all part.
 /// ponytail: roles by shape only; let the user reassign them if files fool it.
-fn classify(bodies: Vec<(String, Vec<Tri>)>) -> Option<(Vec<Tri>, FileSetup)> {
-    let boxes: Vec<_> = bodies.iter().map(|(_, t)| bbox(t)).collect();
+fn classify(bodies: Vec<io::Body>) -> Option<(Vec<io::Body>, FileSetup)> {
+    let boxes: Vec<_> = bodies.iter().map(|b| bbox(&b.tris)).collect();
     let within = |a: &([f64; 3], [f64; 3]), b: &([f64; 3], [f64; 3])| (0..3).all(|k| a.0[k] >= b.0[k] - 0.05 && a.1[k] <= b.1[k] + 0.05);
     let is_box = |t: &[Tri], b: &([f64; 3], [f64; 3])| {
         let full = (0..3).map(|k| b.1[k] - b.0[k]).product::<f64>();
         full > 0.0 && (volume(t) / full - 1.0).abs() < 0.01
     };
     let s = (0..bodies.len())
-        .filter(|&i| is_box(&bodies[i].1, &boxes[i]) && (0..bodies.len()).any(|j| j != i && within(&boxes[j], &boxes[i])))
-        .max_by(|&a, &b| volume(&bodies[a].1).total_cmp(&volume(&bodies[b].1)))?;
+        .filter(|&i| is_box(&bodies[i].tris, &boxes[i]) && (0..bodies.len()).any(|j| j != i && within(&boxes[j], &boxes[i])))
+        .max_by(|&a, &b| volume(&bodies[a].tris).total_cmp(&volume(&bodies[b].tris)))?;
     let stock = boxes[s];
-    let to_work = |p: [f64; 3]| [p[0] - stock.0[0], p[1] - stock.0[1], p[2] - stock.1[2]];
     let (mut part, mut fixtures, mut parts, mut held) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-    for (i, (name, t)) in bodies.into_iter().enumerate() {
+    for (i, b) in bodies.into_iter().enumerate() {
         if i == s {
             continue;
         }
         if within(&boxes[i], &stock) {
-            part.extend(t);
-            parts.push(name);
+            parts.push(b.name.clone());
+            part.push(b);
         } else {
-            fixtures.extend(t.into_iter().map(|t| t.map(to_work)));
-            held.push(name);
+            fixtures.extend(b.tris);
+            held.push(b.name);
         }
     }
     let roles = format!("stock: body {}; part: {}; holding: {}", s + 1, parts.join(", "), if held.is_empty() { "none".into() } else { held.join(", ") });
-    Some((part, FileSetup { stock, fixtures, roles }))
+    Some((part, FileSetup { stock, holder: Holder { name: String::new(), tris: fixtures, seat: stock.0 }, roles }))
 }
 
 pub struct Dxf {
@@ -129,14 +131,38 @@ impl Model {
             let text = std::fs::read(path).map_err(|e| fail(e.to_string()))?;
             let (loops, units_stated) = io::load_dxf(&String::from_utf8_lossy(&text)).map_err(fail)?;
             let dxf = Dxf { loops, depth: 3.0, pockets: false, units_stated };
-            return Ok(Model { name, raw: io::extrude(&dxf.loops, dxf.depth, dxf.pockets, 0.1), dxf: Some(dxf), setup: None });
+            return Ok(Model { name, raw: io::extrude(&dxf.loops, dxf.depth, dxf.pockets, 0.1), dxf: Some(dxf), setup: None, holes: Vec::new(), cones: Vec::new() });
         }
         let bodies = io::load_bodies(path).map_err(fail)?;
-        let all = || bodies.iter().flat_map(|(_, t)| t.iter().copied()).collect();
-        match classify(bodies.clone()) {
-            Some((raw, setup)) => Ok(Model { name, raw, dxf: None, setup: Some(setup) }),
-            None => Ok(Model { name, raw: all(), dxf: None, setup: None }),
-        }
+        let (part, setup) = match classify(bodies.clone()) {
+            Some((part, setup)) => (part, Some(setup)),
+            None => (bodies, None),
+        };
+        Ok(Model {
+            name,
+            raw: part.iter().flat_map(|b| b.tris.iter().copied()).collect(),
+            dxf: None,
+            setup,
+            holes: part.iter().flat_map(|b| b.holes.iter().cloned()).collect(),
+            cones: part.iter().flat_map(|b| b.cones.iter().cloned()).collect(),
+        })
+    }
+
+    /// The part placed in the stock, and what the planner needs of it.
+    pub fn job(&self, stock: &Stock) -> (Vec<Tri>, cam::Setup) {
+        let part = self.placed(stock.part_at);
+        let (lo, hi) = self.bounds();
+        let at = stock.part_at;
+        let s = [at[0] - lo[0], at[1] - lo[1], -at[2] - hi[2]];
+        let setup = cam::Setup {
+            holes: self.holes.iter().map(|h| cam::Hole { at: [h.at[0] + s[0], h.at[1] + s[1]], d: h.d, top: h.top + s[2], bottom: h.bottom + s[2] }).collect(),
+            cones: self.cones.iter().map(|c| cam::Cone { at: [c.at[0] + s[0], c.at[1] + s[1]], apex: c.apex + s[2], half_angle: c.half_angle, bottom: c.bottom + s[2], top: c.top + s[2] }).collect(),
+            stock: stock.size,
+            floor: floor_of(&part, stock.size[2]),
+            safe_z: stock.safe_z,
+            res: stock.res,
+        };
+        (part, setup)
     }
 
     /// Lowest and highest corners.
@@ -229,16 +255,125 @@ impl Stock {
     }
 }
 
-struct Fixture {
-    model: Model,
-    /// Where the file's origin lands in the work frame.
-    at: [f64; 3],
+fn vises_file() -> std::path::PathBuf {
+    tools::dir().with_file_name("vises.json")
 }
 
-impl Fixture {
-    fn tris(&self) -> Vec<Tri> {
-        self.model.raw.iter().map(|t| t.map(|p| [p[0] + self.at[0], p[1] + self.at[1], p[2] + self.at[2]])).collect()
+/// A vise or fixture model, and where the stock sits in it.
+#[derive(Clone)]
+pub struct Holder {
+    pub name: String,
+    /// In the model's own frame.
+    pub tris: Vec<Tri>,
+    /// The stock's front-left-bottom corner, in the model's frame.
+    pub seat: [f64; 3],
+}
+
+impl Holder {
+    /// Any model file as a vise: the holding bodies of a whole-setup file seated as it has
+    /// them, else every body, the stock centred over it and set down.
+    pub fn open(path: &Path, size: [f64; 3]) -> Result<Holder, String> {
+        let name = path.file_stem().map_or("vise".into(), |s| s.to_string_lossy().into_owned());
+        let bodies = io::load_bodies(path).map_err(|e| format!("Could not open {}: {e}", path.display()))?;
+        if let Some((_, s)) = classify(bodies.clone()) {
+            return Ok(Holder { name, ..s.holder });
+        }
+        let tris: Vec<Tri> = bodies.into_iter().flat_map(|b| b.tris).collect();
+        let (lo, hi) = bbox(&tris);
+        let mut h = Holder { name, tris, seat: [(lo[0] + hi[0] - size[0]) / 2.0, (lo[1] + hi[1] - size[1]) / 2.0, hi[2]] };
+        h.drop(size);
+        Ok(h)
     }
+
+    fn origin(&self, size: [f64; 3]) -> [f64; 3] {
+        [self.seat[0], self.seat[1], self.seat[2] + size[2]]
+    }
+
+    /// In the work frame, for stock of `size`.
+    pub fn work(&self, size: [f64; 3]) -> Vec<Tri> {
+        let o = self.origin(size);
+        self.tris.iter().map(|t| t.map(|p| [p[0] - o[0], p[1] - o[1], p[2] - o[2]])).collect()
+    }
+
+    /// Sets the stock down on the highest part of the model under it: a step's ledge, or the
+    /// floor between plain jaws.
+    pub fn drop(&mut self, size: [f64; 3]) {
+        let e = 0.01; // clear of the walls it sits against
+        let r = [self.seat[0] + e, self.seat[1] + e, self.seat[0] + size[0] - e, self.seat[1] + size[1] - e];
+        let top = self.tris.iter().filter_map(|t| top_in(t, r)).fold(f64::MIN, f64::max);
+        if top > f64::MIN {
+            self.seat[2] = top;
+        }
+    }
+
+    /// Where a view ray (work frame) first meets the model: the point in the model's frame and
+    /// that face's normal, turned towards the viewer.
+    pub fn pick(&self, size: [f64; 3], (o, d): (Vec3, Vec3)) -> Option<([f64; 3], [f64; 3])> {
+        let w = self.origin(size);
+        let (o, d) = ([o.x + w[0], o.y + w[1], o.z + w[2]], [d.x, d.y, d.z]);
+        let sub = |a: [f64; 3], b: [f64; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+        let cross = |a: [f64; 3], b: [f64; 3]| [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+        let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+        let mut best: Option<(f64, [f64; 3])> = None;
+        for &[a, b, c] in &self.tris {
+            // Möller–Trumbore
+            let (e1, e2) = (sub(b, a), sub(c, a));
+            let p = cross(d, e2);
+            let det = dot(e1, p);
+            if det.abs() < 1e-12 {
+                continue;
+            }
+            let t0 = sub(o, a);
+            let u = dot(t0, p) / det;
+            let q = cross(t0, e1);
+            let v = dot(d, q) / det;
+            let t = dot(e2, q) / det;
+            if u >= 0.0 && v >= 0.0 && u + v <= 1.0 && t > 0.0 && best.is_none_or(|b| t < b.0) {
+                let n = cross(e1, e2);
+                let (l, s) = (dot(n, n).sqrt(), if dot(n, d) > 0.0 { -1.0 } else { 1.0 });
+                best = Some((t, [s * n[0] / l, s * n[1] / l, s * n[2] / l]));
+            }
+        }
+        best.map(|(t, n)| ([o[0] + d[0] * t, o[1] + d[1] * t, o[2] + d[2] * t], n))
+    }
+
+    /// Seats the stock by a clicked face: on a face looking up it sits on it, against a wall
+    /// facing along X or Y it butts that side up to it. False for a slanted face.
+    pub fn seat_on(&mut self, size: [f64; 3], p: [f64; 3], n: [f64; 3]) -> bool {
+        if n[2] > 0.9 {
+            self.seat[2] = p[2];
+        } else if let Some(k) = (0..2).find(|&k| n[k].abs() > 0.9) {
+            self.seat[k] = if n[k] > 0.0 { p[k] } else { p[k] - size[k] };
+        } else {
+            return false;
+        }
+        true
+    }
+}
+
+/// The highest point of a triangle over the rectangle `[x0, y0, x1, y1]`: it is flat, so the
+/// highest corner of the triangle clipped to the rectangle.
+fn top_in(t: &Tri, [x0, y0, x1, y1]: [f64; 4]) -> Option<f64> {
+    let mut poly = t.to_vec();
+    for (k, lim, keep_above) in [(0, x0, true), (0, x1, false), (1, y0, true), (1, y1, false)] {
+        let inside = |p: &[f64; 3]| if keep_above { p[k] >= lim } else { p[k] <= lim };
+        let mut out = Vec::new();
+        for i in 0..poly.len() {
+            let (a, b) = (poly[i], poly[(i + 1) % poly.len()]);
+            if inside(&a) {
+                out.push(a);
+            }
+            if inside(&a) != inside(&b) {
+                let f = (lim - a[k]) / (b[k] - a[k]);
+                out.push([a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f, a[2] + (b[2] - a[2]) * f]);
+            }
+        }
+        poly = out;
+        if poly.is_empty() {
+            return None;
+        }
+    }
+    poly.iter().map(|p| p[2]).reduce(f64::max)
 }
 
 pub struct Sliced {
@@ -275,7 +410,10 @@ struct App {
     ops: Vec<Op>,
     stock: Stock,
     model: Option<Model>,
-    fixture: Option<Fixture>,
+    /// The vise or fixture, and the vise files used before.
+    holder: Option<Holder>,
+    vises: Vec<std::path::PathBuf>,
+    seating: bool,
     placing_jaws: bool,
     sliced: Option<Sliced>,
     slicing: Option<Receiver<Result<Sliced, String>>>,
@@ -295,8 +433,33 @@ struct App {
     /// The before-slicing questions are open.
     asking: bool,
     tabs: bool,
+    tab_opts: cam::TabOpts,
+    /// The tools every machine shares, and whether the Tools tab is editing them.
+    library: Machine,
+    saved_lib: Vec<u8>,
+    editing_library: bool,
     two_sided: bool,
     auto_notes: Vec<String>,
+    /// What happened: errors, warnings, notes. Shown docked at the bottom or in its own window.
+    log: Vec<(f64, Level, String)>,
+    /// Watching gSender, on the Device page in gSender mode.
+    gwatch: Option<sender::GWatch>,
+    log_mode: LogMode,
+    started: std::time::Instant,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Level {
+    Info,
+    Warning,
+    Error,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum LogMode {
+    Hidden,
+    Docked,
+    Window,
 }
 
 impl Default for App {
@@ -315,7 +478,9 @@ impl Default for App {
             ops: Vec::new(),
             stock: Stock { size: [100.0, 100.0, 20.0], part_at: [5.0, 5.0, 0.0], jaws: Vec::new(), grip: 5.0, jaw_thickness: 15.0, jaw_overhang: 20.0, safe_z: 5.0, res: 0.2 },
             model: None,
-            fixture: None,
+            holder: None,
+            vises: std::fs::read(vises_file()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default(),
+            seating: false,
             placing_jaws: false,
             sliced: None,
             slicing: None,
@@ -333,8 +498,16 @@ impl Default for App {
             note: None,
             asking: false,
             tabs: false,
+            tab_opts: cam::TabOpts::default(),
+            library: tools::library(),
+            saved_lib: Vec::new(),
+            editing_library: false,
             two_sided: false,
             auto_notes: Vec::new(),
+            log: Vec::new(),
+            gwatch: None,
+            log_mode: LogMode::Hidden,
+            started: std::time::Instant::now(),
         }
     }
 }
@@ -373,6 +546,11 @@ impl eframe::App for App {
         if let Some(rx) = &self.slicing {
             match rx.try_recv() {
                 Ok(Ok(s)) => {
+                    let (cut, _, min) = cam::stats(&s.moves, &s.passes, self.machine().rapid_rate);
+                    self.say(Level::Info, format!("sliced: {} programs, cutting {:.1} m, about {:.0} min", s.split.len(), cut / 1000.0, min.ceil()));
+                    for w in s.warnings.clone() {
+                        self.say(Level::Warning, w);
+                    }
                     (self.show_layers, self.sliced, self.slicing, self.tab, self.dirty, self.next_program) = (s.layers, Some(s), None, Tab::Preview, true, 0);
                 }
                 Ok(Err(e)) => (self.error, self.slicing) = (Some(e), None),
@@ -380,13 +558,49 @@ impl eframe::App for App {
                 Err(_) => (self.error, self.slicing) = (Some("slicing failed".into()), None),
             }
         }
-        if self.link.is_some() {
+        if self.link.is_some() || self.gwatch.is_some() {
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
         }
+        // Errors and notes set anywhere land in the log.
+        if let Some(e) = self.error.take() {
+            self.say(Level::Error, e);
+        }
+        if let Some(n) = self.note.take() {
+            self.say(Level::Info, n);
+        }
         Panel::top("bar").show(ui, |ui| self.bar(ui));
+        match self.log_mode {
+            LogMode::Docked => {
+                Panel::bottom("log").resizable(true).default_size(160.0).show(ui, |ui| self.log_ui(ui));
+            }
+            LogMode::Window => {
+                let ctx = ui.ctx().clone();
+                ctx.show_viewport_immediate(egui::ViewportId::from_hash_of("slicercam-log"), egui::ViewportBuilder::default().with_title("SlicerCam log").with_inner_size([760.0, 320.0]), |ui, _| {
+                    CentralPanel::default().show(ui, |ui| self.log_ui(ui));
+                    if ui.ctx().input(|i| i.viewport().close_requested()) {
+                        self.log_mode = LogMode::Docked;
+                    }
+                });
+            }
+            LogMode::Hidden => {}
+        }
         if self.asking {
             egui::Window::new("Before slicing").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ui.ctx(), |ui| {
-                ui.checkbox(&mut self.tabs, "Smart tabs").on_hover_text("Where the part is cut free, leave small tabs holding it to the stock, sized to the part");
+                ui.checkbox(&mut self.tabs, "Hold the part (smart tabs)").on_hover_text("Where the cut sets the part free, keep it held to the stock; sizes left on Auto come from the part");
+                if self.tabs {
+                    let o = &mut self.tab_opts;
+                    ui.horizontal(|ui| {
+                        ui.selectable_value(&mut o.style, cam::TabStyle::Tabs, "Tabs at the bottom of the outline");
+                        ui.selectable_value(&mut o.style, cam::TabStyle::Skin, "Skin over the stock bottom");
+                    });
+                    if o.style == cam::TabStyle::Tabs {
+                        let mut per = o.per_side.map(|n| n as f64);
+                        opt(ui, "Tabs per side", &mut per, None, "");
+                        o.per_side = per.map(|n| n.round().max(1.0) as usize);
+                        opt(ui, "Tab width", &mut o.width, None, " mm");
+                    }
+                    opt(ui, if o.style == cam::TabStyle::Tabs { "Tab height" } else { "Skin thickness (0.3 if unset)" }, &mut o.height, None, " mm");
+                }
                 ui.checkbox(&mut self.two_sided, "Two-sided job").on_hover_text("Cut the top half, turn the part over front to back, cut the bottom half");
                 if self.two_sided {
                     ui.small("Half-way through, you turn the part over front to back and zero X/Y on the same corner again.");
@@ -414,11 +628,21 @@ impl eframe::App for App {
                     if self.dirty {
                         self.rebuild_scene();
                     }
-                    if let Some(ray) = self.view.ui(ui)
-                        && self.placing_jaws
-                        && let Some(side) = self.stock.side_hit(ray)
-                    {
-                        self.toggle_jaw(side);
+                    if let Some(ray) = self.view.ui(ui) {
+                        if self.placing_jaws
+                            && let Some(side) = self.stock.side_hit(ray)
+                        {
+                            self.toggle_jaw(side);
+                        } else if self.seating
+                            && let Some(h) = &mut self.holder
+                            && let Some((p, n)) = h.pick(self.stock.size, ray)
+                        {
+                            if h.seat_on(self.stock.size, p, n) {
+                                (self.sliced, self.dirty) = (None, true);
+                            } else {
+                                self.note = Some("Click a flat face or a wall facing along X or Y to seat the stock.".into());
+                            }
+                        }
                     }
                 });
             }
@@ -453,7 +677,63 @@ impl App {
         self.current = all.iter().position(|m| m.name == name).unwrap_or(0);
         self.machines = all;
         self.saved = serde_json::to_vec(self.machine()).unwrap_or_default();
+        self.library = tools::library();
+        self.saved_lib = serde_json::to_vec(&self.library).unwrap_or_default();
         self.seen = stamp;
+    }
+
+    fn say(&mut self, level: Level, text: String) {
+        if level == Level::Error && self.log_mode == LogMode::Hidden {
+            self.log_mode = LogMode::Docked;
+        }
+        self.log.push((self.started.elapsed().as_secs_f64(), level, text));
+    }
+
+    fn log_ui(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.strong("Log");
+            match self.log_mode {
+                LogMode::Window => {
+                    if ui.button("Dock").clicked() {
+                        self.log_mode = LogMode::Docked;
+                    }
+                }
+                _ => {
+                    if ui.button("Detach ⧉").on_hover_text("Open the log in its own window").clicked() {
+                        self.log_mode = LogMode::Window;
+                    }
+                    if ui.button("Hide").clicked() {
+                        self.log_mode = LogMode::Hidden;
+                    }
+                }
+            }
+            if ui.button("Copy").clicked() {
+                let text: String = self.log.iter().map(|(t, l, m)| format!("{:02}:{:02} {l:?}: {m}\n", (*t / 60.0) as u32, (*t % 60.0) as u32)).collect();
+                ui.ctx().copy_text(text);
+            }
+            if ui.button("Clear").clicked() {
+                self.log.clear();
+            }
+        });
+        ui.separator();
+        egui::ScrollArea::vertical().stick_to_bottom(true).auto_shrink([false, false]).show(ui, |ui| {
+            for (t, level, msg) in &self.log {
+                let colour = match level {
+                    Level::Info => ui.visuals().text_color(),
+                    Level::Warning => egui::Color32::YELLOW,
+                    Level::Error => egui::Color32::LIGHT_RED,
+                };
+                ui.horizontal_wrapped(|ui| {
+                    ui.weak(format!("{:02}:{:02}", (*t / 60.0) as u32, (*t % 60.0) as u32));
+                    ui.colored_label(colour, msg);
+                });
+            }
+        });
+    }
+
+    /// This machine's tools with the shared library's.
+    fn kit(&self) -> Machine {
+        tools::with_library(self.machine(), &self.library)
     }
 
     /// Save the current machine when it changed here.
@@ -463,6 +743,13 @@ impl App {
             match tools::save(self.machine()) {
                 Ok(()) => (self.saved, self.seen) = (now, tools::stamp()),
                 Err(e) => self.error = Some(format!("Could not save {}: {e}", self.machine().name)),
+            }
+        }
+        let lib = serde_json::to_vec(&self.library).unwrap_or_default();
+        if lib != self.saved_lib && !self.library.tools.is_empty() {
+            match tools::save(&self.library) {
+                Ok(()) => (self.saved_lib, self.seen) = (lib, tools::stamp()),
+                Err(e) => self.error = Some(format!("Could not save the main library: {e}")),
             }
         }
     }
@@ -486,7 +773,10 @@ impl App {
             });
             ui.label("Material");
             ui.add(egui::TextEdit::singleline(&mut self.material).desired_width(130.0).hint_text("e.g. Aluminum"));
-            let materials = self.machine().materials();
+            let materials = self.kit().materials();
+            if self.material.trim().is_empty() && materials.len() == 1 {
+                self.material = materials[0].clone();
+            }
             egui::ComboBox::from_id_salt("materials").selected_text("").width(20.0).show_ui(ui, |ui| {
                 for m in materials {
                     let label = m.clone();
@@ -498,8 +788,10 @@ impl App {
                 if ui.add_enabled(can, egui::Button::new(if self.slicing.is_some() { "Slicing…" } else { "Slice" })).clicked() {
                     self.asking = true;
                 }
-                if let Some(e) = &self.error {
-                    ui.colored_label(egui::Color32::LIGHT_RED, e);
+                let errors = self.log.iter().filter(|l| l.1 == Level::Error).count();
+                let label = if errors > 0 { format!("Log ⚠ {errors}") } else { "Log".into() };
+                if ui.selectable_label(self.log_mode != LogMode::Hidden, label).clicked() {
+                    self.log_mode = if self.log_mode == LogMode::Hidden { LogMode::Docked } else { LogMode::Hidden };
                 }
             });
         });
@@ -538,8 +830,17 @@ impl App {
 
         ui.heading("Stock");
         let s = &mut self.stock;
+        let was = s.size;
         for (k, axis) in ["X", "Y", "Z"].iter().enumerate() {
             changed |= num(ui, &format!("Size {axis}"), &mut s.size[k], 0.1..=2000.0, " mm");
+        }
+        if was != s.size
+            && let Some(h) = &mut self.holder
+        {
+            // stays centred where it was, and settles onto the vise
+            h.seat[0] -= (s.size[0] - was[0]) / 2.0;
+            h.seat[1] -= (s.size[1] - was[1]) / 2.0;
+            h.drop(s.size);
         }
         ui.horizontal(|ui| {
             if ui.button("Fit to part + 5 mm").clicked() {
@@ -580,28 +881,58 @@ impl App {
         changed |= num(ui, "Past stock ends", &mut s.jaw_overhang, 0.0..=500.0, " mm");
         ui.separator();
 
-        ui.heading("Fixture");
-        if ui.button(if self.fixture.is_some() { "Replace fixture…" } else { "Load fixture…" }).clicked()
-            && let Some(path) = rfd::FileDialog::new().add_filter("Models", &["stl", "step", "stp", "iges", "igs", "obj", "3mf", "glb", "gltf"]).pick_file()
-        {
-            match Model::open(&path) {
-                Ok(model) => (self.fixture, changed) = (Some(Fixture { model, at: [0.0; 3] }), true),
+        ui.heading("Vise / fixture");
+        let mut open = None;
+        ui.horizontal(|ui| {
+            let shown = self.holder.as_ref().map_or("None".into(), |h| h.name.clone());
+            egui::ComboBox::from_id_salt("vise").selected_text(shown).show_ui(ui, |ui| {
+                if ui.selectable_label(self.holder.is_none(), "None").clicked() {
+                    (self.holder, changed) = (None, true);
+                }
+                for p in &self.vises {
+                    if ui.selectable_label(false, p.file_stem().map_or_else(|| p.display().to_string(), |s| s.to_string_lossy().into_owned())).clicked() {
+                        open = Some(p.clone());
+                    }
+                }
+            });
+            if ui.button("Open vise model…").clicked() {
+                open = rfd::FileDialog::new().add_filter("Models", &["stl", "step", "stp", "iges", "igs", "obj", "3mf", "glb", "gltf"]).pick_file();
+            }
+        });
+        if let Some(path) = open {
+            match Holder::open(&path, self.stock.size) {
+                Ok(h) => {
+                    (self.holder, changed) = (Some(h), true);
+                    self.vises.retain(|p| p != &path);
+                    self.vises.insert(0, path);
+                    self.vises.truncate(10);
+                    let _ = std::fs::write(vises_file(), serde_json::to_vec(&self.vises).unwrap_or_default());
+                }
                 Err(e) => self.error = Some(e),
             }
         }
-        if let Some(f) = &mut self.fixture {
-            ui.label(&f.model.name);
+        let size = self.stock.size;
+        if let Some(h) = &mut self.holder {
+            ui.toggle_value(&mut self.seating, "Click the vise to seat the stock");
+            ui.small("A ledge or floor: the stock sits on it. A jaw face: the stock butts up to it.");
+            ui.horizontal(|ui| {
+                if ui.button("Drop onto vise").clicked() {
+                    h.drop(size);
+                    changed = true;
+                }
+                if ui.button("Centre in vise").clicked() {
+                    let (lo, hi) = bbox(&h.tris);
+                    h.seat[0] = (lo[0] + hi[0] - size[0]) / 2.0;
+                    h.seat[1] = (lo[1] + hi[1] - size[1]) / 2.0;
+                    h.drop(size);
+                    changed = true;
+                }
+            });
             for (k, axis) in ["X", "Y", "Z"].iter().enumerate() {
-                changed |= num(ui, &format!("File origin at {axis}"), &mut f.at[k], -2000.0..=2000.0, " mm");
+                changed |= num(ui, &format!("Stock corner {axis} in vise"), &mut h.seat[k], -2000.0..=2000.0, " mm");
             }
-            if ui.button("Under the stock, centred").clicked() {
-                let ((lo, hi), [sx, sy, sz]) = (f.model.bounds(), self.stock.size);
-                f.at = [sx / 2.0 - (lo[0] + hi[0]) / 2.0, sy / 2.0 - (lo[1] + hi[1]) / 2.0, -sz - hi[2]];
-                changed = true;
-            }
-            if ui.button("Remove fixture").clicked() {
-                (self.fixture, changed) = (None, true);
-            }
+        } else {
+            self.seating = false;
         }
         ui.separator();
         ui.collapsing("Advanced", |ui| {
@@ -625,12 +956,12 @@ impl App {
 
     fn operations(&mut self, ui: &mut egui::Ui) {
         ui.heading("Operations");
-        let tool_names: Vec<String> = self.machine().tools.iter().map(|t| t.name.clone()).collect();
+        let tool_names: Vec<String> = self.kit().tools.iter().map(|t| t.name.clone()).collect();
         if tool_names.is_empty() {
             ui.label("This machine has no tools yet: add or import them on the Tools tab.");
         }
         if ui
-            .add_enabled(self.model.is_some() && !tool_names.is_empty(), egui::Button::new("✨ Auto: plan operations from the part"))
+            .add_enabled(self.model.is_some() && !tool_names.is_empty(), egui::Button::new("Auto: plan operations from the part"))
             .on_hover_text("Face, rough with the biggest flat, rest-rough with smaller ones, waterline the walls, then finish, from this machine's tools and their data for the material")
             .clicked()
         {
@@ -640,14 +971,14 @@ impl App {
             ui.small(format!("• {n}"));
         }
         ui.horizontal_wrapped(|ui| {
-            for kind in [OpKind::Face, OpKind::Rough, OpKind::Waterline, OpKind::Finish] {
+            for kind in [OpKind::Face, OpKind::Rough, OpKind::Waterline, OpKind::Finish, OpKind::Drill, OpKind::Bore, OpKind::Chamfer, OpKind::Contour] {
                 if ui.add_enabled(!tool_names.is_empty(), egui::Button::new(format!("+ {}", op_label(kind)))).clicked() {
                     let tool = self.ops.last().map_or(tool_names[0].clone(), |o| o.tool.clone());
                     self.ops.push(Op { kind, tool, step_down: None, stepover: None, feed: None, plunge: None, rpm: None, leave: 0.0, shallow_only: false });
                 }
             }
         });
-        let machine = self.machines[self.current].clone();
+        let machine = self.kit();
         let (mut remove, mut up) = (None, None);
         for (i, op) in self.ops.iter_mut().enumerate() {
             egui::Frame::group(ui.style()).show(ui, |ui| {
@@ -677,7 +1008,7 @@ impl App {
                     None => ui.colored_label(egui::Color32::YELLOW, "No cutting data for this material: set each value"),
                 };
                 opt(ui, "Step-down", &mut op.step_down, row.as_ref().and_then(|r| r.step_down), " mm");
-                if op.kind != OpKind::Waterline {
+                if matches!(op.kind, OpKind::Face | OpKind::Rough | OpKind::Finish | OpKind::Bore) {
                     opt(ui, "Stepover", &mut op.stepover, row.as_ref().and_then(|r| r.stepover), " mm");
                 }
                 opt(ui, "Feed", &mut op.feed, row.as_ref().map(|r| r.feed), " mm/min");
@@ -701,7 +1032,7 @@ impl App {
             return;
         }
         ui.separator();
-        match tools::resolve(self.machine(), &self.material, &self.ops) {
+        match tools::resolve(&self.kit(), &self.material, &self.ops) {
             Ok(passes) => {
                 ui.label("Cut order (each tool does all its work before the next):");
                 let mut last = 0;
@@ -767,28 +1098,33 @@ impl App {
     }
 
     fn tools_tab(&mut self, ui: &mut egui::Ui) {
-        ui.heading(format!("Tools for {}", self.machine().name));
+        ui.horizontal(|ui| {
+            let name = self.machine().name.clone();
+            ui.selectable_value(&mut self.editing_library, false, format!("{name}'s own tools"));
+            ui.selectable_value(&mut self.editing_library, true, "Main library (every machine)");
+        });
+        ui.small("A machine uses its own tools and the main library's; its own win when names match. Imports go to the list shown.");
         ui.horizontal(|ui| {
             if ui.button("Import Fusion 360 / CamCraft library…").clicked()
                 && let Some(path) = rfd::FileDialog::new().add_filter("Tool library", &["json", "camtools"]).pick_file()
             {
                 self.note = Some(match std::fs::read(&path).map_err(|e| e.to_string()).and_then(|b| tools::import(&b)) {
-                    Ok((found, skipped)) => format!("{} tools added or updated, {skipped} skipped (not flat or ball end mills)", self.machines[self.current].merge(found)),
+                    Ok((found, skipped)) => {
+                        let target = if self.editing_library { &mut self.library } else { &mut self.machines[self.current] };
+                        format!("{} tools added or updated in {}, {skipped} skipped (kinds SlicerCam does not cut with yet)", target.merge(found), target.name)
+                    }
                     Err(e) => e,
                 });
             }
             if ui.button("+ Tool").clicked() {
-                let m = &mut self.machines[self.current];
+                let m = if self.editing_library { &mut self.library } else { &mut self.machines[self.current] };
                 m.tools.push(Tool { name: format!("Tool {}", m.tools.len() + 1), ..Default::default() });
                 self.tool_open = Some(m.tools.len() - 1);
             }
         });
-        if let Some(n) = &self.note {
-            ui.label(n);
-        }
         ui.separator();
         let default_material = if self.material.trim().is_empty() { tools::ANY.to_string() } else { self.material.trim().to_string() };
-        let m = &mut self.machines[self.current];
+        let m = if self.editing_library { &mut self.library } else { &mut self.machines[self.current] };
         let mut remove = None;
         for (i, t) in m.tools.iter_mut().enumerate() {
             let open = self.tool_open == Some(i);
@@ -804,6 +1140,8 @@ impl App {
                     ui.text_edit_singleline(&mut t.name);
                     ui.selectable_value(&mut t.kind, ToolKind::Flat, "Flat end");
                     ui.selectable_value(&mut t.kind, ToolKind::Ball, "Ball end");
+                    ui.selectable_value(&mut t.kind, ToolKind::Drill, "Drill");
+                    ui.selectable_value(&mut t.kind, ToolKind::Chamfer, "V / chamfer");
                     if ui.button("Delete tool").clicked() {
                         remove = Some(i);
                     }
@@ -813,6 +1151,12 @@ impl App {
                     ui.add(egui::DragValue::new(&mut t.diameter).range(0.0..=100.0).speed(0.01).suffix(" mm"));
                 });
                 opt(ui, "Flute length", &mut t.flute_len, None, " mm");
+                if matches!(t.kind, ToolKind::Drill | ToolKind::Chamfer) {
+                    opt(ui, "Point angle (included)", &mut t.angle, None, "°");
+                }
+                if t.kind == ToolKind::Chamfer {
+                    opt(ui, "Tip flat", &mut t.tip_d, None, " mm");
+                }
                 let mut cc = t.center_cutting == Some(true);
                 if ui.checkbox(&mut cc, "Centre cutting (may plunge straight down)").on_hover_text("Unticked: it ramps into material, at the ramp angle in its cutting data").changed() {
                     t.center_cutting = Some(cc);
@@ -828,8 +1172,9 @@ impl App {
                         ui.add(egui::TextEdit::singleline(&mut c.material).desired_width(110.0));
                         egui::ComboBox::from_id_salt(("op", i, r)).selected_text(c.op.map_or("any".into(), |o| format!("{o:?}"))).show_ui(ui, |ui| {
                             ui.selectable_value(&mut c.op, None, "any");
-                            ui.selectable_value(&mut c.op, Some(OpKind::Rough), "Rough");
-                            ui.selectable_value(&mut c.op, Some(OpKind::Finish), "Finish");
+                            for k in [OpKind::Face, OpKind::Rough, OpKind::Waterline, OpKind::Finish, OpKind::Drill, OpKind::Bore, OpKind::Chamfer, OpKind::Contour] {
+                                ui.selectable_value(&mut c.op, Some(k), op_label(k));
+                            }
                         });
                         ui.add(egui::DragValue::new(&mut c.feed).range(0.0..=50000.0));
                         for v in [&mut c.plunge] {
@@ -933,18 +1278,45 @@ impl App {
         ui.separator();
         if m.conn == Conn::GSender {
             ui.small("In gSender: turn on Remote Mode and connect to the machine. The job goes over with M6 tool changes, and you run it from gSender.");
-            let ready = self.sliced.is_some() && !m.host.trim().is_empty();
-            if ui.add_enabled(ready, egui::Button::new("Send job to gSender")).clicked()
-                && let Some(s) = &self.sliced
+            let g = self.gwatch.as_ref().map(|w| w.state());
+            match &g {
+                None => {
+                    if ui.add_enabled(!m.host.trim().is_empty(), egui::Button::new("Connect to gSender")).clicked() {
+                        self.gwatch = Some(sender::GWatch::start(m.host.trim()));
+                    }
+                }
+                Some(g) => {
+                    if !g.connected {
+                        match &g.error {
+                            Some(e) => {
+                                ui.colored_label(egui::Color32::LIGHT_RED, e);
+                            }
+                            None => {
+                                ui.label("Connecting to gSender…");
+                            }
+                        }
+                    } else if let Some(port) = &g.port {
+                        ui.label(format!("gSender has the machine on {port}"));
+                        ui.label(format!("Job: {}   Machine: {}", g.workflow, if g.active.is_empty() { "?" } else { &g.active }));
+                    } else {
+                        ui.colored_label(egui::Color32::YELLOW, "gSender is up but has no machine connected: connect it in gSender");
+                    }
+                    if ui.button(if g.connected { "Disconnect" } else { "Retry" }).clicked() {
+                        self.gwatch = (!g.connected).then(|| sender::GWatch::start(m.host.trim()));
+                    }
+                }
+            }
+            let idle = g.as_ref().is_some_and(|g| g.idle());
+            let send = ui.add_enabled(self.sliced.is_some() && idle, egui::Button::new("Send job to gSender"));
+            let send = if !idle { send.on_disabled_hover_text("Connect to gSender first; it must have the machine connected, with no job running or paused") } else { send };
+            if send.clicked()
+                && let (Some(s), Some(g)) = (&self.sliced, &g)
             {
                 let name = format!("{}.nc", self.model.as_ref().map_or("job", |m| &m.name));
-                self.note = Some(match sender::gsender_upload(m.host.trim(), &name, &s.m6) {
+                self.note = Some(match sender::gsender_upload(m.host.trim(), &name, &s.m6, g.port.as_deref()) {
                     Ok(port) => format!("Loaded {name} into gSender ({port})"),
                     Err(e) => e,
                 });
-            }
-            if let Some(n) = &self.note {
-                ui.label(n);
             }
             return;
         }
@@ -1065,8 +1437,9 @@ impl App {
             Ok(m) => {
                 let size = m.size();
                 (self.stock.size, self.stock.part_at) = m.stock_from_file().unwrap_or(([size[0] + 10.0, size[1] + 10.0, size[2]], [5.0, 5.0, 0.0]));
-                if m.setup.is_some() {
+                if let Some(s) = &m.setup {
                     self.stock.jaws.clear(); // the file's own vise holds it
+                    self.holder = Some(Holder { name: format!("{} (from the file)", m.name), ..s.holder.clone() });
                 }
                 self.model = Some(m);
                 (self.sliced, self.error, self.dirty, self.fit) = (None, None, true, true);
@@ -1075,29 +1448,25 @@ impl App {
         }
     }
 
-    /// What the cutter must stay out of: the jaws and the fixture.
+    /// What the cutter must stay out of: the jaws and the vise.
     fn avoid(&self) -> Vec<Tri> {
         let mut avoid = self.stock.jaw_tris();
-        if let Some(f) = &self.fixture {
-            avoid.extend(f.tris());
-        }
-        if let Some(s) = self.model.as_ref().and_then(|m| m.setup.as_ref()) {
-            avoid.extend_from_slice(&s.fixtures);
+        if let Some(h) = &self.holder {
+            avoid.extend(h.work(self.stock.size));
         }
         avoid
     }
 
     fn slice(&mut self) {
         let Some(m) = &self.model else { return };
-        let passes = match tools::resolve(self.machine(), &self.material, &self.ops) {
+        let passes = match tools::resolve(&self.kit(), &self.material, &self.ops) {
             Ok(p) => p,
             Err(e) => return self.error = Some(e),
         };
-        let part = m.placed(self.stock.part_at);
-        let setup = cam::Setup { stock: self.stock.size, floor: floor_of(&part, self.stock.size[2]), safe_z: self.stock.safe_z, res: self.stock.res };
+        let (part, setup) = m.job(&self.stock);
         let avoid = self.avoid();
         let name = m.name.clone();
-        let (tabs, two) = (self.tabs, self.two_sided);
+        let (tabs, two) = (self.tabs.then_some(self.tab_opts), self.two_sided);
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let _ = tx.send(slice_job(&part, &avoid, &setup, passes, &name, tabs, two));
@@ -1108,10 +1477,14 @@ impl App {
 
     fn auto(&mut self) {
         let Some(m) = &self.model else { return };
-        let part = m.placed(self.stock.part_at);
-        let setup = cam::Setup { stock: self.stock.size, floor: floor_of(&part, self.stock.size[2]), safe_z: self.stock.safe_z, res: self.stock.res };
-        match tools::auto_ops(self.machine(), &self.material, &part, &self.avoid(), &setup) {
-            Ok((ops, notes)) => (self.ops, self.auto_notes, self.error) = (ops, notes, None),
+        let (part, setup) = m.job(&self.stock);
+        match tools::auto_ops(&self.kit(), &self.material, &part, &self.avoid(), &setup) {
+            Ok((ops, notes)) => {
+                for n in &notes {
+                    self.log.push((self.started.elapsed().as_secs_f64(), Level::Info, format!("auto: {n}")));
+                }
+                (self.ops, self.auto_notes, self.error) = (ops, notes, None);
+            }
             Err(e) => self.error = Some(e),
         }
     }
@@ -1146,11 +1519,8 @@ impl App {
         if !jaws.is_empty() {
             scene.meshes.push(SceneMesh::solid(mesh(&jaws), Rgb(90, 110, 140)));
         }
-        if let Some(f) = &self.fixture {
-            scene.meshes.push(SceneMesh::solid(mesh(&f.tris()), Rgb(120, 140, 110)));
-        }
-        if let Some(s) = &m.setup {
-            scene.meshes.push(SceneMesh::solid(mesh(&s.fixtures), Rgb(120, 140, 110)));
+        if let Some(h) = &self.holder {
+            scene.meshes.push(SceneMesh::solid(mesh(&h.work(self.stock.size)), Rgb(120, 140, 110)));
         }
         if let (true, Some(s)) = (previewing, &self.sliced)
             && !s.tabs.is_empty()
@@ -1206,13 +1576,17 @@ fn op_label(k: OpKind) -> &'static str {
         OpKind::Rough => "Roughing",
         OpKind::Waterline => "Waterline (walls)",
         OpKind::Finish => "Finishing",
+        OpKind::Drill => "Drilling",
+        OpKind::Bore => "Boring (helical)",
+        OpKind::Chamfer => "Countersinks",
+        OpKind::Contour => "Cutout (outline, tabs)",
     }
 }
 
 /// Plan and post a job, on one side or two, with holding tabs or not: the app's Slice and the MCP
 /// server's `slice` both run this. Two-sided: the first side is cut down to the part's middle,
 /// then the part is turned over front to back and the second side cut down to the same middle.
-fn slice_job(part: &[Tri], avoid: &[Tri], setup: &cam::Setup, passes: Vec<Pass>, name: &str, tabs: bool, two_sided: bool) -> Result<Sliced, String> {
+fn slice_job(part: &[Tri], avoid: &[Tri], setup: &cam::Setup, passes: Vec<Pass>, name: &str, tabs: Option<cam::TabOpts>, two_sided: bool) -> Result<Sliced, String> {
     let [_, sy, sz] = setup.stock;
     let d_max = passes.iter().map(|p| p.d).fold(0.0, f64::max);
     let safe = setup.safe_z + cam::top(avoid).unwrap_or(0.0).max(0.0);
@@ -1222,15 +1596,29 @@ fn slice_job(part: &[Tri], avoid: &[Tri], setup: &cam::Setup, passes: Vec<Pass>,
     let sides = if two_sided { vec![(part.to_vec(), mid), (cam::flip(part, setup.stock), -sz - mid)] } else { vec![(part.to_vec(), setup.floor)] };
     let mut s = Sliced { moves: Vec::new(), passes: Vec::new(), layers: 0, split: Vec::new(), m6: String::new(), warnings: Vec::new(), flip_at: None, tabs: Vec::new() };
     for (k, (part, floor)) in sides.iter().enumerate() {
-        let setup = cam::Setup { stock: setup.stock, floor: *floor, safe_z: setup.safe_z, res: setup.res };
+        // The second side's holes turned over with the part; its countersinks open downward then.
+        let holes = if k == 1 { setup.holes.iter().map(|h| h.flipped(setup.stock)).collect() } else { setup.holes.clone() };
+        let cones = if k == 1 { Vec::new() } else { setup.cones.clone() };
+        let mut setup = cam::Setup { floor: *floor, holes, cones, ..setup.clone() };
         let label = if two_sided { ["Side A: ", "Side B: "][k] } else { "" };
         let mut avoid = avoid.to_vec();
-        if tabs && k + 1 == sides.len() {
-            // Tabs only where the last cut sets the part free.
+        if let Some(opts) = tabs
+            && k + 1 == sides.len()
+        {
+            // Holding only where the last cut sets the part free.
             if two_sided || *floor <= -sz + 0.01 {
-                let t = cam::tabs(part, &setup, d_max);
-                s.tabs = if k == 1 { cam::flip(&t, setup.stock) } else { t.clone() };
-                avoid.extend(t);
+                match opts.style {
+                    cam::TabStyle::Tabs => {
+                        let t = cam::tabs(part, &setup, d_max, &opts);
+                        s.tabs = if k == 1 { cam::flip(&t, setup.stock) } else { t.clone() };
+                        avoid.extend(t);
+                    }
+                    cam::TabStyle::Skin => {
+                        let skin = opts.height.unwrap_or(0.3);
+                        setup.floor += skin;
+                        s.warnings.push(format!("a {skin:.2} mm skin is left over the stock bottom: cut or sand it off to free the part"));
+                    }
+                }
             } else {
                 s.warnings.push("no tabs: the part does not go through the stock, so the stock below holds it".into());
             }
@@ -1277,13 +1665,37 @@ mod tests {
         let stock = cam::box_tris([10.0, 10.0, 20.0], [60.0, 40.0, 30.0]);
         let part = cam::box_tris([15.0, 15.0, 20.0], [55.0, 35.0, 28.0]);
         let jaw = cam::box_tris([0.0, 10.0, 15.0], [11.0, 40.0, 23.0]);
-        let (p, s) = classify(vec![("jaw".into(), jaw), ("stock".into(), stock), ("part".into(), part.clone())]).unwrap();
+        let body = |n: &str, tris| io::Body { name: n.into(), tris, ..Default::default() };
+        let (p, s) = classify(vec![body("jaw", jaw), body("stock", stock), body("part", part.clone())]).unwrap();
+        let p: Vec<Tri> = p.into_iter().flat_map(|b| b.tris).collect();
         assert_eq!(p, part);
         assert_eq!(s.stock, ([10.0, 10.0, 20.0], [60.0, 40.0, 30.0]));
-        assert_eq!(bbox(&s.fixtures), ([-10.0, 0.0, -15.0], [1.0, 30.0, -7.0]));
-        let m = Model { name: "t".into(), raw: p, dxf: None, setup: Some(s) };
+        assert_eq!(bbox(&s.holder.work([50.0, 30.0, 10.0])), ([-10.0, 0.0, -15.0], [1.0, 30.0, -7.0]));
+        let m = Model { name: "t".into(), raw: p, dxf: None, setup: Some(s), holes: Vec::new(), cones: Vec::new() };
         assert_eq!(m.stock_from_file(), Some(([50.0, 30.0, 10.0], [5.0, 5.0, 2.0])));
-        assert!(classify(vec![("part".into(), part)]).is_none());
+        assert!(classify(vec![body("part", part)]).is_none());
+    }
+
+    /// A step-jaw vise: narrow stock drops to the floor, wide stock onto the ledges; a click
+    /// on a ledge seats it there, a click on a jaw face butts it up to it.
+    #[test]
+    fn seats_stock_in_a_vise() {
+        let mut tris = cam::box_tris([0.0, 0.0, -20.0], [100.0, 50.0, -10.0]); // floor
+        tris.extend(cam::box_tris([0.0, 0.0, -10.0], [10.0, 50.0, 20.0])); // left jaw
+        tris.extend(cam::box_tris([10.0, 0.0, -10.0], [15.0, 50.0, 0.0])); // its ledge
+        let mut h = Holder { name: "v".into(), tris, seat: [20.0, 10.0, 99.0] };
+        h.drop([60.0, 30.0, 15.0]);
+        assert_eq!(h.seat[2], -10.0);
+        let wide = [80.0, 30.0, 15.0];
+        h.seat[0] = 12.0;
+        h.drop(wide);
+        assert_eq!(h.seat[2], 0.0);
+        // looking down at the ledge, at x 12.5 in the vise: work x 0.5
+        let (p, n) = h.pick(wide, (Vec3::new(0.5, 5.0, 50.0), Vec3::new(0.0, 0.0, -1.0))).unwrap();
+        assert!((p[2] - 0.0).abs() < 1e-9 && n[2] > 0.99);
+        // looking at the jaw's inner face from the right, below its top
+        let (p, n) = h.pick(wide, (Vec3::new(50.0, 5.0, -10.0), Vec3::new(-1.0, 0.0, 0.0))).unwrap();
+        assert!(h.seat_on(wide, p, n));
+        assert!((h.seat[0] - 10.0).abs() < 1e-9);
     }
 }
-

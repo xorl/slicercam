@@ -1,15 +1,26 @@
 //! Models in (STL, DXF, and through SolidCraft's engine STEP, IGES, OBJ, 3MF, glTF and the
 //! rest it opens), G-code out.
 
+use crate::cam::{Cone, Hole};
 use crate::cam::{Move, Pass, Tri};
 use std::fmt::Write;
 use std::path::Path;
 
-/// Each body of any model file SlicerCam opens, by name, in mm. An STL is one body.
-pub fn load_bodies(path: &Path) -> Result<Vec<(String, Vec<Tri>)>, String> {
+/// A body of a model file, in the file's frame, mm.
+#[derive(Clone, Default)]
+pub struct Body {
+    pub name: String,
+    pub tris: Vec<Tri>,
+    /// Round holes and countersinks, from the exact faces when the file has them.
+    pub holes: Vec<Hole>,
+    pub cones: Vec<Cone>,
+}
+
+/// Each body of any model file SlicerCam opens. An STL is one body, without exact faces.
+pub fn load_bodies(path: &Path) -> Result<Vec<Body>, String> {
     let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
     if ext == "stl" {
-        return Ok(vec![("body".into(), load_stl(&std::fs::read(path).map_err(|e| e.to_string())?)?)]);
+        return Ok(vec![Body { name: "body".into(), tris: load_stl(&std::fs::read(path).map_err(|e| e.to_string())?)?, ..Default::default() }]);
     }
     // SolidCraft reads the file and meshes it, body by body; each STL comes back through our reader.
     let tmp = std::env::temp_dir().join(format!("slicercam-{}.stl", std::process::id()));
@@ -20,7 +31,7 @@ pub fn load_bodies(path: &Path) -> Result<Vec<(String, Vec<Tri>)>, String> {
     let p = path.to_string_lossy();
     let opened = s.execute("doc.open", &serde_json::json!({"path": p})).map_err(|e| e.to_string())?;
     let names: Vec<String> = opened.pointer("/bodies").and_then(|b| b.as_array()).into_iter().flatten().filter_map(|n| n.as_str().map(String::from)).collect();
-    let mut export = |bodies: Option<&str>| {
+    let export = |s: &mut solidcraft_engine::Session, bodies: Option<&str>| {
         let mut args = serde_json::json!({"path": tmp.to_string_lossy(), "chord": 0.01});
         if let Some(b) = bodies {
             args["bodies"] = serde_json::json!([b]);
@@ -31,9 +42,81 @@ pub fn load_bodies(path: &Path) -> Result<Vec<(String, Vec<Tri>)>, String> {
         load_stl(&bytes?)
     };
     if names.len() < 2 {
-        return Ok(vec![("body".into(), export(None)?)]);
+        let tris = export(&mut s, None)?;
+        let (holes, cones) = match names.first() {
+            Some(n) => features(&s.execute("model.faces", &serde_json::json!({"body": n})).unwrap_or_default(), &tris),
+            None => (Vec::new(), Vec::new()),
+        };
+        return Ok(vec![Body { name: names.into_iter().next().unwrap_or("body".into()), tris, holes, cones }]);
     }
-    names.into_iter().map(|n| export(Some(&n)).map(|t| (n, t))).collect()
+    let mut out = Vec::new();
+    for n in names {
+        let tris = export(&mut s, Some(&n))?;
+        let (holes, cones) = features(&s.execute("model.faces", &serde_json::json!({"body": &n})).unwrap_or_default(), &tris);
+        out.push(Body { name: n, tris, holes, cones });
+    }
+    Ok(out)
+}
+
+/// Vertical round holes and countersinks among a body's exact faces (`model.faces`). Faces
+/// split in pieces are put back together by axis and radius; a whole round face with no
+/// material on its axis is a hole, one with material there a boss. Depths come from the mesh.
+fn features(faces: &serde_json::Value, tris: &[Tri]) -> (Vec<Hole>, Vec<Cone>) {
+    let v3 = |v: &serde_json::Value| -> Option<[f64; 3]> { Some([v.get(0)?.as_f64()?, v.get(1)?.as_f64()?, v.get(2)?.as_f64()?]) };
+    let key = |x: f64| (x * 100.0).round() as i64;
+    let verts = || tris.iter().flatten();
+    // A point on the axis just off any vertex: inside the solid if an upward ray crosses it an odd number of times.
+    let solid_at = |x: f64, y: f64, z: f64| {
+        let (x, y) = (x + 1.3e-4, y + 0.7e-4);
+        let mut n = 0;
+        for [a, b, c] in tris {
+            let det = (b[1] - c[1]) * (a[0] - c[0]) + (c[0] - b[0]) * (a[1] - c[1]);
+            if det.abs() < 1e-12 {
+                continue;
+            }
+            let l1 = ((b[1] - c[1]) * (x - c[0]) + (c[0] - b[0]) * (y - c[1])) / det;
+            let l2 = ((c[1] - a[1]) * (x - c[0]) + (a[0] - c[0]) * (y - c[1])) / det;
+            let l3 = 1.0 - l1 - l2;
+            if l1 >= 0.0 && l2 >= 0.0 && l3 >= 0.0 && l1 * a[2] + l2 * b[2] + l3 * c[2] > z {
+                n += 1;
+            }
+        }
+        n % 2 == 1
+    };
+    let mut cyl: std::collections::BTreeMap<(i64, i64, i64), ([f64; 2], f64, f64)> = Default::default();
+    let mut cones = Vec::new();
+    for f in faces.get("faces").and_then(|f| f.as_array()).into_iter().flatten() {
+        let area = f.get("area").and_then(|a| a.as_f64()).unwrap_or(0.0);
+        if let Some(c) = f.get("cylinder")
+            && let (Some(o), Some(ax), Some(r)) = (c.get("origin").and_then(v3), c.get("axis").and_then(v3), c.get("radius").and_then(|r| r.as_f64()))
+            && ax[2].abs() > 0.999
+        {
+            cyl.entry((key(o[0]), key(o[1]), key(r))).or_insert(([o[0], o[1]], r, 0.0)).2 += area;
+        }
+        if let Some(c) = f.get("cone")
+            && let (Some(apex), Some(ax), Some(half)) = (c.get("apex").and_then(v3), c.get("axis").and_then(v3), c.get("half_angle_deg").and_then(|r| r.as_f64()))
+            && ax[2].abs() > 0.999
+            && half > 1.0
+            && half < 89.0
+        {
+            let k = half.to_radians().tan();
+            let on: Vec<f64> = verts().filter(|p| p[2] > apex[2] + 1e-6 && ((p[0] - apex[0]).hypot(p[1] - apex[1]) - (p[2] - apex[2]) * k).abs() < 0.02).map(|p| p[2]).collect();
+            let (Some(lo), Some(hi)) = (on.iter().copied().reduce(f64::min), on.iter().copied().reduce(f64::max)) else { continue };
+            if hi - lo > 0.05 && !solid_at(apex[0], apex[1], (lo + hi) / 2.0) {
+                cones.push(Cone { at: [apex[0], apex[1]], apex: apex[2], half_angle: half, bottom: lo, top: hi });
+            }
+        }
+    }
+    let mut holes = Vec::new();
+    for (at, r, area) in cyl.into_values() {
+        let on: Vec<f64> = verts().filter(|p| ((p[0] - at[0]).hypot(p[1] - at[1]) - r).abs() < 0.02_f64.max(0.005 * r)).map(|p| p[2]).collect();
+        let (Some(lo), Some(hi)) = (on.iter().copied().reduce(f64::min), on.iter().copied().reduce(f64::max)) else { continue };
+        let whole = area >= 0.7 * std::f64::consts::TAU * r * (hi - lo);
+        if hi - lo > 0.05 && whole && !solid_at(at[0], at[1], (lo + hi) / 2.0) {
+            holes.push(Hole { at, d: 2.0 * r, top: hi, bottom: lo });
+        }
+    }
+    (holes, cones)
 }
 
 /// Binary or ASCII STL.
@@ -351,7 +434,7 @@ mod tests {
         bin.extend([0u8; 2]);
         assert_eq!(load_stl(&bin).unwrap(), tris);
 
-        let p = |no, name: &str, feed| Pass { op: OpKind::Rough, tool_name: name.into(), tool_no: no, tool: ToolKind::Flat, d: 6.0, center_cutting: true, ramp_angle: None, shallow_only: false, flute_len: None, step_down: 1.0, stepover: 2.0, leave: 0.0, feed, plunge: 300.0, rpm: 10000.0 };
+        let p = |no, name: &str, feed| Pass { op: OpKind::Rough, tool_name: name.into(), tool_no: no, tool: ToolKind::Flat, d: 6.0, angle: None, tip_d: 0.0, center_cutting: true, ramp_angle: None, shallow_only: false, flute_len: None, step_down: 1.0, stepover: 2.0, leave: 0.0, feed, plunge: 300.0, rpm: 10000.0 };
         let passes = [p(1, "a", 1000.0), p(2, "b", 500.0)];
         let mv = |rapid, p, pass| Move { rapid, p, layer: 0, pass };
         let moves = [mv(true, [1.0, 2.0, 5.0], 0), mv(false, [1.0, 2.0, -1.0], 0), mv(false, [4.0, 2.0, -1.0], 0), mv(false, [4.0, 2.0, -1.0], 0), mv(true, [0.0, 0.0, 5.0], 1), mv(false, [9.0, 0.0, 5.0], 1)];

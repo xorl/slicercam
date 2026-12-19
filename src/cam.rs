@@ -20,6 +20,10 @@ pub enum ToolKind {
     #[default]
     Flat,
     Ball,
+    /// Twist drill: holes of its own diameter, pecked.
+    Drill,
+    /// V-shaped: chamfer mill, countersink, spot drill. Its angle is the included one.
+    Chamfer,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -33,6 +37,43 @@ pub enum OpKind {
     Waterline,
     /// Rows riding the surface: floors and 3D shapes.
     Finish,
+    /// Peck-drill the holes of the drill's diameter.
+    Drill,
+    /// Helical bore, with an end mill, the holes bigger than it.
+    Bore,
+    /// Countersinks with a V tool of their angle.
+    Chamfer,
+    /// Cut the part out round its outline, down to the floor, over the tabs. Other operations
+    /// then keep near the part instead of clearing the whole stock.
+    Contour,
+}
+
+/// A vertical round hole, or a stretch of one between two depths, in the work frame.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Hole {
+    pub at: [f64; 2],
+    pub d: f64,
+    pub top: f64,
+    pub bottom: f64,
+}
+
+/// A countersink: a cone opening upward round a vertical axis.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Cone {
+    pub at: [f64; 2],
+    pub apex: f64,
+    /// From the axis, degrees.
+    pub half_angle: f64,
+    /// Where it ends, below and above.
+    pub bottom: f64,
+    pub top: f64,
+}
+
+impl Hole {
+    /// Turned over front to back in the stock, as [`flip`] does the part.
+    pub fn flipped(&self, stock: [f64; 3]) -> Hole {
+        Hole { at: [self.at[0], stock[1] - self.at[1]], d: self.d, top: -stock[2] - self.bottom, bottom: -stock[2] - self.top }
+    }
 }
 
 /// An operation as the user sets it up: numbers left empty come from the tool's cutting data.
@@ -58,6 +99,32 @@ pub struct Op {
     pub shallow_only: bool,
 }
 
+/// How the part is held once the cut frees it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TabStyle {
+    /// Small bridges at the bottom of the outline.
+    #[default]
+    Tabs,
+    /// A thin layer left over the whole stock bottom (onion skin).
+    Skin,
+}
+
+/// Tab choices; each size left empty is worked out from the part.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct TabOpts {
+    #[serde(default)]
+    pub style: TabStyle,
+    /// Tabs on each side of the part.
+    #[serde(default)]
+    pub per_side: Option<usize>,
+    #[serde(default)]
+    pub width: Option<f64>,
+    /// Tab height, or skin thickness.
+    #[serde(default)]
+    pub height: Option<f64>,
+}
+
 /// An operation with every number settled, ready to cut.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Pass {
@@ -68,6 +135,9 @@ pub struct Pass {
     pub tool: ToolKind,
     pub d: f64,
     pub flute_len: Option<f64>,
+    /// V tools: included angle, degrees, and the flat at the tip.
+    pub angle: Option<f64>,
+    pub tip_d: f64,
     /// Cuts at its centre, so it may plunge straight down into material.
     pub center_cutting: bool,
     /// Degrees from horizontal to ramp into material at; required when it does not cut at its centre.
@@ -81,7 +151,11 @@ pub struct Pass {
     pub rpm: f64,
 }
 
+#[derive(Clone, Default)]
 pub struct Setup {
+    /// Round holes and countersinks of the part, found in the model.
+    pub holes: Vec<Hole>,
+    pub cones: Vec<Cone>,
     /// Stock size X, Y, Z.
     pub stock: [f64; 3],
     /// The lowest Z to cut (the part's bottom, never below the stock's).
@@ -225,14 +299,25 @@ impl Cutter {
                 if dist <= reach {
                     let dist = dist.min(r);
                     let drop = match kind {
-                        ToolKind::Flat => 0.0,
                         ToolKind::Ball => r - (r * r - dist * dist).sqrt(),
+                        _ => 0.0,
                     };
                     kernel.push((di, dj, drop));
                 }
             }
         }
         Cutter { kernel }
+    }
+
+    /// A V tool: `angle` included, flat `tip_d` across at the tip.
+    pub fn vee(d: f64, angle: f64, tip_d: f64, res: f64) -> Cutter {
+        let mut c = Cutter::new(ToolKind::Flat, d, res);
+        let k = (angle.to_radians() / 2.0).tan();
+        for e in &mut c.kernel {
+            let dist = ((e.0 * e.0 + e.1 * e.1) as f64).sqrt() * res;
+            e.2 = (dist - tip_d / 2.0).max(0.0) / k;
+        }
+        c
     }
 
     /// Drop-cutter: the lowest tool-tip height at (x, y) that touches nothing in `hm`.
@@ -325,7 +410,14 @@ impl Path {
         let in_air = material <= p[2] + 1e-3;
         let ramp = if in_air || c.pass.center_cutting { None } else { Some(ramp_down(c, route, above)) };
         if let Some(None) = ramp {
-            // No room to ramp: drop into cleared space beside it and feed in from the side.
+            // No room to ramp along the way: spiral down on the spot, or drop into cleared space
+            // beside it and feed in from the side.
+            if let Some(h) = helix_down(c, p, above) {
+                self.enter(c, &h[..1], layer);
+                h[1..].iter().for_each(|&q| self.push(false, q, layer, n));
+                self.push(false, p, layer, n);
+                return true;
+            }
             let Some(q) = side_in(c, p) else { return false };
             if !self.enter(c, &[q], layer) {
                 return false;
@@ -347,6 +439,46 @@ impl Path {
         }
         true
     }
+}
+
+/// A helix down to `p` at the pass's ramp angle, round a circle a quarter of the tool across
+/// that clears the part there; None where the circle does not fit.
+fn helix_down(c: &Ctx, p: [f64; 3], from_z: f64) -> Option<Vec<[f64; 3]>> {
+    let angle = c.pass.ramp_angle?.to_radians();
+    let rho = c.pass.d / 4.0;
+    // the circle passes through p; try it on each side
+    let fits = |r: &Vec<[f64; 3]>| r.iter().all(|q| c.cutter.z(c.obstacles, q[0], q[1]) <= p[2] - c.pass.leave + 1e-9);
+    let round = (0..8)
+        .map(|k| {
+            let t = k as f64 * std::f64::consts::TAU / 8.0;
+            let centre = [p[0] - rho * t.cos(), p[1] - rho * t.sin()];
+            let mut r = circle(centre, rho, 0.0, c.res);
+            // start the circle on p
+            let at = r.iter().enumerate().min_by(|a, b| dist2([p[0], p[1]], *a.1).total_cmp(&dist2([p[0], p[1]], *b.1))).map_or(0, |a| a.0);
+            r.pop();
+            let n = r.len();
+            r.rotate_left(at % n);
+            r.push(r[0]);
+            r[0] = [p[0], p[1], 0.0];
+            r
+        })
+        .find(fits)?;
+    let per = round.len() - 1;
+    let drop = std::f64::consts::TAU * rho * angle.tan() / per as f64;
+    // built from the bottom up, so it ends exactly on p (round[0] is p)
+    let mut up = Vec::new();
+    let (mut z, mut i) = (p[2], 0usize);
+    while z < from_z {
+        up.push([round[i % per][0], round[i % per][1], z]);
+        z += drop;
+        i += per - 1; // backwards round the circle
+        if up.len() > 200_000 {
+            return None;
+        }
+    }
+    up.push([round[i % per][0], round[i % per][1], from_z]);
+    up.reverse();
+    Some(up)
 }
 
 /// The nearest point within a diameter of `p`, at its depth, with no material left there and a
@@ -435,6 +567,12 @@ pub fn plan(part: &[Tri], avoid: &[Tri], setup: &Setup, passes: &[Pass]) -> Resu
     let res = setup.res;
     let depth = -setup.floor;
     for p in passes {
+        // how deep into the stock this pass goes
+        let depth = match p.op {
+            OpKind::Face => -top(part).unwrap_or(0.0).min(0.0),
+            OpKind::Chamfer => -setup.cones.iter().map(|c| c.apex).fold(0.0, f64::min),
+            _ => depth,
+        };
         if let Some(l) = p.flute_len
             && depth > l + 1e-9
         {
@@ -443,12 +581,26 @@ pub fn plan(part: &[Tri], avoid: &[Tri], setup: &Setup, passes: &[Pass]) -> Resu
         if p.step_down <= 0.0 || p.stepover <= 0.0 || p.stepover > p.d {
             return Err(format!("{}: step-down must be positive and stepover between 0 and the diameter", p.tool_name));
         }
+        let fits = match p.op {
+            OpKind::Drill => p.tool == ToolKind::Drill,
+            OpKind::Chamfer => p.tool == ToolKind::Chamfer && p.angle.is_some_and(|a| a > 0.0 && a < 180.0),
+            OpKind::Bore | OpKind::Contour => p.tool == ToolKind::Flat,
+            _ => matches!(p.tool, ToolKind::Flat | ToolKind::Ball),
+        };
+        if !fits {
+            return Err(format!("{} ({:?}) cannot do {:?}", p.tool_name, p.tool, p.op));
+        }
         if !p.center_cutting && p.ramp_angle.is_none_or(|a| a <= 0.0 || a >= 90.0) {
             return Err(format!("{} does not cut at its centre and has no ramp angle (0-90°) to enter material with", p.tool_name));
         }
     }
     let (lo, hi) = grid(setup.stock, passes.iter().map(|p| p.d).fold(0.0, f64::max), res);
+    let part_map = Heightmap::of(part, lo, hi, res, setup.floor);
     let obstacles = Heightmap::of(part, lo, hi, res, setup.floor).with(&Heightmap::of(avoid, lo, hi, res, setup.floor).grown());
+    // With a cutout, the slot round the outline is its work and what lies outside it scrap: the
+    // rest only works over the part, as far out as its tool's radius.
+    let cutout = passes.iter().any(|p| p.op == OpKind::Contour);
+    let through = setup.floor <= -setup.stock[2] + 0.01;
     let safe = setup.safe_z + top(avoid).unwrap_or(0.0).max(0.0);
     let mut stock = Heightmap::stock(lo, hi, res, setup.stock);
     let xs: Vec<f64> = (0..=(sx / res).ceil() as usize).map(|i| (i as f64 * res).min(sx)).collect();
@@ -458,9 +610,14 @@ pub fn plan(part: &[Tri], avoid: &[Tri], setup: &Setup, passes: &[Pass]) -> Resu
     let mut warnings = Vec::new();
     let mut layer = 0;
     for (n, p) in passes.iter().enumerate() {
-        let cutter = Cutter::new(p.tool, p.d, res);
+        let cutter = match (p.tool, p.angle) {
+            (ToolKind::Chamfer, Some(a)) => Cutter::vee(p.d, a, p.tip_d, res),
+            _ => Cutter::new(p.tool, p.d, res),
+        };
         let start = path.moves.len();
         let mut skipped = 0;
+        let reach = cutout.then(|| Cutter::new(ToolKind::Flat, p.d + 2.0 * res, res));
+        let near = |x: f64, y: f64| reach.as_ref().is_none_or(|k| k.z(&part_map, x, y) > setup.floor + 0.01);
         {
             let c = Ctx { obstacles: &obstacles, stock: &stock, cutter: &cutter, pass: p, n, safe, res };
             match p.op {
@@ -476,7 +633,7 @@ pub fn plan(part: &[Tri], avoid: &[Tri], setup: &Setup, passes: &[Pass]) -> Resu
                         for (r, &y) in ys.iter().enumerate() {
                             let mut from = None;
                             for i in 0..=xs.len() {
-                                let cut = i < xs.len() && cl[r][i] <= z + 1e-9 && cutter.z(&stock, xs[i], y) > z + 1e-3;
+                                let cut = i < xs.len() && cl[r][i] <= z + 1e-9 && cutter.z(&stock, xs[i], y) > z + 1e-3 && near(xs[i], y);
                                 match (cut, from) {
                                     (true, None) => from = Some(i),
                                     (false, Some(s)) => {
@@ -528,10 +685,152 @@ pub fn plan(part: &[Tri], avoid: &[Tri], setup: &Setup, passes: &[Pass]) -> Resu
                     let mut z = top_of_part;
                     while z > setup.floor + 1e-9 {
                         z = (z - p.step_down).max(setup.floor);
-                        for lp in contours(&cl, &xs, &ys, z, &|x, y| cutter.z(&obstacles, x, y)) {
+                        let loops = contours(&cl, &xs, &ys, z, &|x, y| cutter.z(&obstacles, x, y));
+                        for (k, lp) in loops.iter().enumerate() {
+                            // with a cutout, the outline is its work
+                            if cutout && (outer(&loops, k) || !lp.iter().any(|q| near(q[0], q[1]))) {
+                                continue;
+                            }
                             let route: Vec<[f64; 3]> = lp.iter().map(|q| [q[0], q[1], z]).collect();
                             if !route.iter().any(|q| cutter.z(&stock, q[0], q[1]) > z + 0.01) {
                                 continue; // nothing left on this wall at this level
+                            }
+                            if !path.enter(&c, &route, layer) {
+                                skipped += 1;
+                                continue;
+                            }
+                            route[1..].iter().for_each(|&q| path.push(false, q, layer, n));
+                        }
+                        layer += 1;
+                    }
+                }
+                OpKind::Drill | OpKind::Bore => {
+                    let r = p.d / 2.0;
+                    let mine = |h: &&Hole| if p.op == OpKind::Drill { (h.d - p.d).abs() <= 0.05 } else { h.d >= p.d + 0.1 };
+                    let mut todo: Vec<&Hole> = setup.holes.iter().filter(mine).collect();
+                    while !todo.is_empty() {
+                        let cur = path.at().unwrap_or([0.0, 0.0, 0.0]);
+                        let k = (0..todo.len()).min_by(|&a, &b| dist2(todo[a].at, cur).total_cmp(&dist2(todo[b].at, cur))).unwrap_or(0);
+                        let h = todo.swap_remove(k);
+                        // A through hole: a drill's point goes on past the bottom so it cuts full size.
+                        let past = if p.op == OpKind::Drill { 0.3 * p.d } else { 0.0 };
+                        let bottom = if h.bottom <= -setup.stock[2] + 0.01 && through { h.bottom - past } else { h.bottom.max(setup.floor) };
+                        let ring = |rho: f64| circle(h.at, rho, 0.0, res);
+                        let left = |rho: f64| ring(rho).iter().any(|q| cutter.z(&stock, q[0], q[1]) > bottom + 0.01);
+                        let rho_max = h.d / 2.0 - r;
+                        if !left(rho_max.max(0.0)) {
+                            continue; // already cut
+                        }
+                        let top = (h.top + CLEARANCE).min(0.0).max(cutter.z(&stock, h.at[0] + rho_max.max(0.0), h.at[1]));
+                        if p.op == OpKind::Drill {
+                            // Peck: down a step, out to clear the chips, back down to just above.
+                            let (x, y) = (h.at[0], h.at[1]);
+                            if !path.enter(&c, &[[x, y, top]], layer) {
+                                skipped += 1;
+                                continue;
+                            }
+                            let mut z = top;
+                            while z > bottom + 1e-9 {
+                                if z < top {
+                                    path.push(true, [x, y, z + 0.5], layer, n);
+                                }
+                                z = (z - p.step_down).max(bottom);
+                                path.push(false, [x, y, z], layer, n);
+                                path.push(true, [x, y, top + CLEARANCE], layer, n);
+                            }
+                        } else {
+                            // Rings from the middle out, each a helix down, then round once at the
+                            // bottom; the innermost close enough in that the tool covers the middle.
+                            let mut rhos = vec![rho_max.max(0.0)];
+                            while rhos[rhos.len() - 1] > r + 1e-9 {
+                                rhos.push((rhos[rhos.len() - 1] - p.stepover).max(0.0));
+                            }
+                            rhos.reverse();
+                            for rho in rhos {
+                                let pitch = match (p.center_cutting, p.ramp_angle) {
+                                    (true, _) => p.step_down,
+                                    (false, Some(a)) => p.step_down.min(std::f64::consts::TAU * rho * a.to_radians().tan()),
+                                    _ => 0.0,
+                                };
+                                if pitch <= 1e-6 {
+                                    skipped += 1; // no room to helix in, and it may not plunge
+                                    continue;
+                                }
+                                let round = circle(h.at, rho, 0.0, res);
+                                let top = top.max(cutter.z(&stock, round[0][0], round[0][1]));
+                                let start = [round[0][0], round[0][1], top];
+                                if !path.enter(&c, &[start], layer) {
+                                    skipped += 1;
+                                    continue;
+                                }
+                                let per = round.len() - 1;
+                                let mut z = top;
+                                let mut i = 0;
+                                while z > bottom + 1e-9 {
+                                    i += 1;
+                                    z = (z - pitch / per as f64).max(bottom);
+                                    let q = round[i % per];
+                                    path.push(false, [q[0], q[1], z], layer, n);
+                                }
+                                for s in 1..=per {
+                                    let q = round[(i + s) % per];
+                                    path.push(false, [q[0], q[1], bottom], layer, n);
+                                }
+                                // off the wall before lifting
+                                path.push(false, [h.at[0], h.at[1], bottom], layer, n);
+                                path.push(true, [h.at[0], h.at[1], top + CLEARANCE], layer, n);
+                            }
+                        }
+                    }
+                    layer += 1;
+                }
+                OpKind::Chamfer => {
+                    let (half, tip) = ((p.angle.unwrap_or(90.0) / 2.0), p.tip_d / 2.0);
+                    let k = half.to_radians().tan();
+                    for cone in setup.cones.iter().filter(|cn| (cn.half_angle - half).abs() <= 1.0) {
+                        let r_top = (cone.top - cone.apex) * k;
+                        let r_bottom = (cone.bottom - cone.apex) * k;
+                        if tip > r_bottom + 0.05 {
+                            warnings.push(format!("{}: its {:.2} mm tip leaves the countersink at X{:.1} Y{:.1} short of its bottom", p.tool_name, p.tip_d, cone.at[0], cone.at[1]));
+                        }
+                        // the tool's flank on the cone: tip height for an offset rho from the axis
+                        let tip_z = |rho: f64| cone.apex + (rho + tip) / k;
+                        let reach = (p.d / 2.0 - tip).max(0.1);
+                        let mut rho = 0.0;
+                        let last = (r_top - p.d / 2.0).max(0.0);
+                        loop {
+                            let round = circle(cone.at, rho, tip_z(rho), res);
+                            if !path.enter(&c, &round[..1], layer) {
+                                skipped += 1;
+                                break;
+                            }
+                            round[1..].iter().for_each(|&q| path.push(false, q, layer, n));
+                            if rho >= last {
+                                break;
+                            }
+                            rho = (rho + reach / 2.0).min(last);
+                        }
+                        path.push(true, [cone.at[0], cone.at[1], cone.top + CLEARANCE], layer, n);
+                    }
+                    layer += 1;
+                }
+                OpKind::Contour => {
+                    // The part's outline where it meets the floor, cut level by level from the
+                    // top, riding up over whatever is in the way there: the tabs.
+                    let ys: Vec<f64> = (0..=(sy / res).ceil() as usize).map(|j| (j as f64 * res).min(sy)).collect();
+                    let level = setup.floor + 0.01;
+                    let cl: Vec<Vec<f64>> = ys.iter().map(|&y| xs.iter().map(|&x| cutter.z(&part_map, x, y)).collect()).collect();
+                    let loops = contours(&cl, &xs, &ys, level, &|x, y| cutter.z(&part_map, x, y));
+                    let mut z = 0.0;
+                    while z > setup.floor + 1e-9 {
+                        z = (z - p.step_down).max(setup.floor);
+                        for (k, lp) in loops.iter().enumerate() {
+                            if !outer(&loops, k) {
+                                continue;
+                            }
+                            let route: Vec<[f64; 3]> = lp.iter().map(|q| [q[0], q[1], z.max(cutter.z(&obstacles, q[0], q[1]))]).collect();
+                            if !route.iter().any(|q| cutter.z(&stock, q[0], q[1]) > q[2] + 0.01) {
+                                continue;
                             }
                             if !path.enter(&c, &route, layer) {
                                 skipped += 1;
@@ -552,7 +851,7 @@ pub fn plan(part: &[Tri], avoid: &[Tri], setup: &Setup, passes: &[Pass]) -> Resu
                             let g = |dx: f64, dy: f64| (cutter.z(&obstacles, q[0] + dx, q[1] + dy) - q[2]).abs() / res;
                             g(res, 0.0).max(g(-res, 0.0)).max(g(0.0, res)).max(g(0.0, -res)) > 1.0
                         };
-                        let work: Vec<bool> = pts.iter().map(|q| cutter.z(&stock, q[0], q[1]) > q[2] + 0.01 && !(p.shallow_only && steep(q))).collect();
+                        let work: Vec<bool> = pts.iter().map(|q| cutter.z(&stock, q[0], q[1]) > q[2] + 0.01 && !(p.shallow_only && steep(q)) && near(q[0], q[1])).collect();
                         let gap = (2.0 * p.d / res).ceil() as usize;
                         let mut spans: Vec<(usize, usize)> = Vec::new();
                         for (i, &w) in work.iter().enumerate() {
@@ -588,7 +887,8 @@ pub fn plan(part: &[Tri], avoid: &[Tri], setup: &Setup, passes: &[Pass]) -> Resu
             }
         }
         if skipped > 0 {
-            warnings.push(format!("{} ({:?}): {skipped} places left uncut, too short to ramp into", p.tool_name, p.op));
+            let why = if p.center_cutting { "it could not get in" } else { "too small to ramp into; tick Centre cutting on the tool if it is one" };
+            warnings.push(format!("{} ({:?}): {skipped} places left uncut, {why}", p.tool_name, p.op));
         }
         if let Some(cur) = path.at() {
             path.push(true, [cur[0], cur[1], safe], layer.saturating_sub(1), n);
@@ -610,6 +910,37 @@ pub fn plan(part: &[Tri], avoid: &[Tri], setup: &Setup, passes: &[Pass]) -> Resu
         }
     }
     Ok(Plan { moves: path.moves, warnings })
+}
+
+fn dist2(a: [f64; 2], b: [f64; 3]) -> f64 {
+    (a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2)
+}
+
+/// A closed circle round `c` at height `z`, its first point repeated at the end.
+fn circle(c: [f64; 2], rho: f64, z: f64, res: f64) -> Vec<[f64; 3]> {
+    let n = if rho < 1e-9 { 1 } else { ((std::f64::consts::TAU * rho / res.min(0.5)).ceil() as usize).max(12) };
+    (0..=n).map(|i| {
+        let t = i as f64 / n as f64 * std::f64::consts::TAU;
+        [c[0] + rho * t.cos(), c[1] + rho * t.sin(), z]
+    }).collect()
+}
+
+/// Whether loop `k` lies inside none of the others.
+fn outer(loops: &[Vec<[f64; 2]>], k: usize) -> bool {
+    let p = loops[k][0];
+    !loops.iter().enumerate().any(|(j, l)| j != k && inside(l, p))
+}
+
+/// Point in polygon, by crossings.
+fn inside(poly: &[[f64; 2]], p: [f64; 2]) -> bool {
+    let mut odd = false;
+    for w in poly.windows(2) {
+        let (a, b) = (w[0], w[1]);
+        if (a[1] > p[1]) != (b[1] > p[1]) && p[0] < a[0] + (p[1] - a[1]) / (b[1] - a[1]) * (b[0] - a[0]) {
+            odd = !odd;
+        }
+    }
+    odd
 }
 
 /// Closed outlines where `cl` (rows at `ys`, columns at `xs`) crosses `z`: marching squares,
@@ -701,7 +1032,8 @@ pub fn shape(part: &[Tri]) -> Shape {
 }
 
 /// Share of the stock's area where a cutter of this shape cannot get within `tol` of the part's
-/// surface (narrow slots, inside corners, fine detail).
+/// surface (narrow slots, inside corners, fine detail). For a flat, only level spots count: on a
+/// slope every flat leaves steps, and that is the finish's work, not a smaller flat's.
 pub fn unreached(part: &[Tri], avoid: &[Tri], setup: &Setup, kind: ToolKind, d: f64, tol: f64) -> f64 {
     let res = setup.res.max(0.4);
     let (lo, hi) = grid(setup.stock, d, res);
@@ -716,8 +1048,14 @@ pub fn unreached(part: &[Tri], avoid: &[Tri], setup: &Setup, kind: ToolKind, d: 
         let mut x = 0.0;
         while x <= setup.stock[0] {
             let (i, j) = surface.cell(x, y);
+            let h = surface.at(i, j);
+            let level = kind != ToolKind::Flat || [(1, 0), (-1, 0), (0, 1), (0, -1)].iter().all(|&(di, dj)| (surface.at(i + di, j + dj) - h).abs() < 0.05 * res);
+            if !level {
+                x += res;
+                continue;
+            }
             total += 1;
-            if cutter.z(&obstacles, x, y) > surface.at(i, j) + tol {
+            if cutter.z(&obstacles, x, y) > h + tol {
                 missed += 1;
             }
             x += res;
@@ -739,7 +1077,7 @@ pub fn flip(tris: &[Tri], stock: [f64; 3]) -> Vec<Tri> {
 /// (1-3 mm); one per side through the part's middle, two on sides over 80 mm. Each reaches from
 /// 1 mm into the part out past where a `d_max` cutter runs.
 /// ponytail: tabs on the centre lines only; pick spots along the real outline if parts need it.
-pub fn tabs(part: &[Tri], setup: &Setup, d_max: f64) -> Vec<Tri> {
+pub fn tabs(part: &[Tri], setup: &Setup, d_max: f64, opts: &TabOpts) -> Vec<Tri> {
     let Some((lo, hi)) = part.iter().flatten().fold(None, |b: Option<([f64; 3], [f64; 3])>, p| {
         let (mut l, mut h) = b.unwrap_or((*p, *p));
         (0..3).for_each(|k| (l[k], h[k]) = (l[k].min(p[k]), h[k].max(p[k])));
@@ -755,10 +1093,13 @@ pub fn tabs(part: &[Tri], setup: &Setup, d_max: f64) -> Vec<Tri> {
         map.at(i, j) > setup.floor + 0.01
     };
     let (w, l) = (hi[0] - lo[0], hi[1] - lo[1]);
-    let width = (2.0 * (w + l) / 40.0).clamp(3.0, 10.0);
-    let height = (0.25 * (hi[2] - setup.floor)).clamp(1.0, 3.0);
+    let width = opts.width.unwrap_or((2.0 * (w + l) / 40.0).clamp(3.0, 10.0));
+    let height = opts.height.unwrap_or((0.25 * (hi[2] - setup.floor)).clamp(1.0, 3.0));
     let (z0, z1, out) = (setup.floor, setup.floor + height, d_max + 2.0);
-    let spots = |len: f64, from: f64| if len > 80.0 { vec![from + len / 3.0, from + 2.0 * len / 3.0] } else { vec![from + len / 2.0] };
+    let spots = |len: f64, from: f64| {
+        let n = opts.per_side.unwrap_or(if len > 80.0 { 2 } else { 1 });
+        (1..=n).map(|i| from + len * i as f64 / (n + 1) as f64).collect::<Vec<_>>()
+    };
     // March in from outside along a line to the first point inside the part.
     let edge = |start: [f64; 2], dir: [f64; 2], len: f64| {
         let n = (len / res).ceil() as usize;
@@ -831,6 +1172,8 @@ mod tests {
             tool: ToolKind::Flat,
             d,
             flute_len: None,
+            angle: None,
+            tip_d: 0.0,
             center_cutting: true,
             ramp_angle: None,
             step_down: 1.0,
@@ -850,7 +1193,7 @@ mod tests {
     fn block_is_left_standing() {
         let (lo, hi, top, bot) = (5.0, 15.0, 0.0, -5.0);
         let tris = box_tris([lo, lo, bot], [hi, hi, top]);
-        let setup = Setup { stock: [20.0, 20.0, 5.0], floor: bot, safe_z: 5.0, res: 0.2 };
+        let setup = Setup { stock: [20.0, 20.0, 5.0], floor: bot, safe_z: 5.0, res: 0.2, ..Default::default() };
         let rough = pass(OpKind::Rough, 3.175, 1.27, 0.0);
         let moves = plan(&tris, &[], &setup, std::slice::from_ref(&rough)).unwrap().moves;
         let r = rough.d / 2.0;
@@ -880,7 +1223,7 @@ mod tests {
     /// tool over it below its top.
     #[test]
     fn jaws_are_avoided() {
-        let setup = Setup { stock: [20.0, 20.0, 10.0], floor: -10.0, safe_z: 5.0, res: 0.2 };
+        let setup = Setup { stock: [20.0, 20.0, 10.0], floor: -10.0, safe_z: 5.0, res: 0.2, ..Default::default() };
         let jaw = box_tris([-10.0, -15.0, -20.0], [30.0, 0.0, -2.0]);
         let p = pass(OpKind::Rough, 6.0, 2.4, 0.0);
         let moves = plan(&[], &jaw, &setup, std::slice::from_ref(&p)).unwrap().moves;
@@ -898,7 +1241,7 @@ mod tests {
     /// at its angle, and without an angle the plan is refused.
     #[test]
     fn ramps_when_it_cannot_plunge() {
-        let setup = Setup { stock: [30.0, 30.0, 4.0], floor: -4.0, safe_z: 5.0, res: 0.2 };
+        let setup = Setup { stock: [30.0, 30.0, 4.0], floor: -4.0, safe_z: 5.0, res: 0.2, ..Default::default() };
         let p = Pass { center_cutting: false, ramp_angle: Some(3.0), ..pass(OpKind::Rough, 6.0, 2.4, 0.0) };
         let moves = plan(&[], &[], &setup, std::slice::from_ref(&p)).unwrap().moves;
         let mut stock_top = 0.0f64; // the deepest cut so far bounds what is still standing
@@ -925,7 +1268,7 @@ mod tests {
     /// island-free pocket needs no full retract between rows.
     #[test]
     fn rapids_down_and_stays_down() {
-        let setup = Setup { stock: [20.0, 20.0, 3.0], floor: -3.0, safe_z: 10.0, res: 0.2 };
+        let setup = Setup { stock: [20.0, 20.0, 3.0], floor: -3.0, safe_z: 10.0, res: 0.2, ..Default::default() };
         let p = pass(OpKind::Rough, 6.0, 2.4, 0.0);
         let moves = plan(&[], &[], &setup, std::slice::from_ref(&p)).unwrap().moves;
         let feed_from_safe = moves.windows(2).any(|w| !w[1].rapid && w[0].p[2] >= 10.0 - 1e-9 && w[1].p[2] < 0.0);
@@ -938,7 +1281,7 @@ mod tests {
     /// block's walls a tool radius out.
     #[test]
     fn faces_and_traces_walls() {
-        let setup = Setup { stock: [20.0, 20.0, 7.0], floor: -7.0, safe_z: 5.0, res: 0.2 };
+        let setup = Setup { stock: [20.0, 20.0, 7.0], floor: -7.0, safe_z: 5.0, res: 0.2, ..Default::default() };
         let block = box_tris([5.0, 5.0, -7.0], [15.0, 15.0, -2.0]);
         let face = plan(&block, &[], &setup, &[pass(OpKind::Face, 6.0, 4.0, 0.0)]).unwrap().moves;
         let deepest = face.iter().map(|m| m.p[2]).fold(0.0, f64::min);
@@ -957,9 +1300,9 @@ mod tests {
     /// A part cut free keeps four tabs bridging it to the stock, at the floor.
     #[test]
     fn tabs_hold_the_part() {
-        let setup = Setup { stock: [40.0, 40.0, 6.0], floor: -6.0, safe_z: 5.0, res: 0.2 };
+        let setup = Setup { stock: [40.0, 40.0, 6.0], floor: -6.0, safe_z: 5.0, res: 0.2, ..Default::default() };
         let block = box_tris([10.0, 10.0, -6.0], [30.0, 30.0, 0.0]);
-        let t = tabs(&block, &setup, 6.0);
+        let t = tabs(&block, &setup, 6.0, &TabOpts::default());
         assert_eq!(t.len(), 4 * 12);
         assert_eq!(top(&t), Some(-6.0 + 1.5));
         let moves = plan(&block, &t, &setup, &[pass(OpKind::Rough, 6.0, 2.0, 0.0)]).unwrap().moves;
@@ -970,9 +1313,62 @@ mod tests {
         assert_eq!(top(&f), Some(0.0));
     }
 
+    /// A through hole drilled with its point past the bottom in pecks; a bigger one bored by
+    /// helix inside its wall; a countersink cut by a V tool sitting in it; nothing else touched.
+    #[test]
+    fn holes_drilled_bored_and_countersunk() {
+        let mut setup = Setup { stock: [40.0, 20.0, 6.0], floor: -6.0, safe_z: 5.0, res: 0.2, ..Default::default() };
+        setup.holes = vec![Hole { at: [10.0, 10.0], d: 4.0, top: 0.0, bottom: -6.0 }, Hole { at: [30.0, 10.0], d: 8.0, top: 0.0, bottom: -4.0 }];
+        setup.cones = vec![Cone { at: [10.0, 10.0], apex: -2.0, half_angle: 45.0, bottom: -2.0 + 2.0, top: 0.0 }];
+        let drill = Pass { tool: ToolKind::Drill, ..pass(OpKind::Drill, 4.0, 1.5, 0.0) };
+        let mv = plan(&[], &[], &setup, std::slice::from_ref(&drill)).unwrap().moves;
+        let cuts: Vec<_> = mv.iter().filter(|m| !m.rapid).collect();
+        assert!(cuts.iter().all(|m| (m.p[0] - 10.0).abs() < 1e-9 && (m.p[1] - 10.0).abs() < 1e-9), "drill only at the 4 mm hole");
+        assert!((cuts.iter().map(|m| m.p[2]).fold(0.0, f64::min) - (-6.0 - 1.2)).abs() < 1e-9, "point past the bottom");
+        assert!(cuts.len() >= 4, "pecked: {}", cuts.len());
+
+        let bore = plan(&[], &[], &setup, &[pass(OpKind::Bore, 3.0, 1.0, 0.0)]).unwrap().moves;
+        // the 3 mm also bores the 4 mm hole; look at the 8 mm one
+        let cuts: Vec<_> = bore.iter().filter(|m| !m.rapid && m.p[2] < 0.0 && m.p[0] > 20.0).collect();
+        assert!(!cuts.is_empty());
+        for m in &cuts {
+            let r = (m.p[0] - 30.0).hypot(m.p[1] - 10.0);
+            assert!(r <= 4.0 - 1.5 + 1e-6, "{:?} past the wall", m.p);
+            assert!(m.p[2] >= -4.0 - 1e-9);
+        }
+        assert!(cuts.iter().any(|m| (m.p[2] + 4.0).abs() < 1e-9), "bored to the bottom");
+
+        let vee = Pass { tool: ToolKind::Chamfer, angle: Some(90.0), ..pass(OpKind::Chamfer, 6.0, 1.0, 0.0) };
+        let cs = plan(&[], &[], &setup, &[vee]).unwrap().moves;
+        let deepest = cs.iter().filter(|m| !m.rapid).map(|m| m.p).fold([0.0, 0.0, 0.0], |a, p| if p[2] < a[2] { p } else { a });
+        assert_eq!(deepest, [10.0, 10.0, -2.0], "tip down at the apex, the flank on the cone");
+    }
+
+    /// A cutout follows the outline a radius out, down to the floor, and rides over the tabs.
+    #[test]
+    fn cutout_rides_over_tabs() {
+        let setup = Setup { stock: [40.0, 40.0, 6.0], floor: -6.0, safe_z: 5.0, res: 0.2, ..Default::default() };
+        let block = box_tris([10.0, 10.0, -6.0], [30.0, 30.0, 0.0]);
+        let t = tabs(&block, &setup, 3.0, &TabOpts::default());
+        let mv = plan(&block, &t, &setup, &[pass(OpKind::Contour, 3.0, 2.0, 0.0)]).unwrap().moves;
+        let cuts: Vec<_> = mv.iter().filter(|m| !m.rapid && m.p[2] < -0.5).collect();
+        assert!(cuts.iter().any(|m| (m.p[2] + 6.0).abs() < 1e-9), "down to the floor");
+        for m in &cuts {
+            let dx = (10.0 - m.p[0]).max(m.p[0] - 30.0).max(0.0);
+            let dy = (10.0 - m.p[1]).max(m.p[1] - 30.0).max(0.0);
+            let off = dx.hypot(dy);
+            // ponytail: the part is sampled at cell centres, so corners may be off by half a cell
+            assert!(off > 1.5 - setup.res / 2.0 && off < 1.5 + 0.5, "{:?} is {off} off the outline", m.p);
+            // over the left tab (y 18.5..21.5), never below its top
+            if m.p[0] < 10.0 && (m.p[1] - 20.0).abs() < 1.0 {
+                assert!(m.p[2] >= -6.0 + 1.5 - 1e-9, "{:?} through the tab", m.p);
+            }
+        }
+    }
+
     #[test]
     fn strategy_measures() {
-        let setup = Setup { stock: [30.0, 20.0, 10.0], floor: -10.0, safe_z: 5.0, res: 0.2 };
+        let setup = Setup { stock: [30.0, 20.0, 10.0], floor: -10.0, safe_z: 5.0, res: 0.2, ..Default::default() };
         // Two blocks with a 4 mm slot between them: a 6 mm tool cannot reach its floor.
         let mut part = box_tris([2.0, 2.0, -10.0], [13.0, 18.0, 0.0]);
         part.extend(box_tris([17.0, 2.0, -10.0], [28.0, 18.0, 0.0]));

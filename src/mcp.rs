@@ -46,10 +46,10 @@ pub fn handle(msg: &Value) -> Option<Value> {
 }
 
 fn catalog() -> Value {
-    let machine = json!({"type": "string", "description": "Machine name (list_machines)."});
+    let machine = json!({"type": "string", "description": "Machine name (list_machines), or \"Main library\" for the tools every machine shares."});
     let row = json!({"type": "object", "required": ["material", "feed", "rpm"], "properties": {
         "material": {"type": "string", "description": "Material name, or * for any material."},
-        "op": {"type": "string", "enum": ["face", "rough", "waterline", "finish"], "description": "Leave out for any operation. Facing falls back to roughing rows, waterline to finishing rows."},
+        "op": {"type": "string", "enum": ["face", "rough", "waterline", "finish", "drill", "bore", "chamfer", "contour"], "description": "Leave out for any operation. Without their own row, facing, boring and cutouts use roughing rows; waterline and finishing use finishing rows, then roughing rows."},
         "feed": {"type": "number", "exclusiveMinimum": 0, "description": "mm/min"},
         "plunge": {"type": "number", "exclusiveMinimum": 0, "description": "mm/min"},
         "rpm": {"type": "number", "exclusiveMinimum": 0},
@@ -69,7 +69,9 @@ fn catalog() -> Value {
         {"name": "add_tool", "description": "Add a cutter to a machine's tool library, or replace one with the same name. Give only what the maker states; cutting data can come later with set_cutting.", "inputSchema": {"type": "object", "required": ["machine", "name", "kind", "diameter"], "properties": {
             "machine": machine,
             "name": {"type": "string"},
-            "kind": {"type": "string", "enum": ["flat", "ball"]},
+            "kind": {"type": "string", "enum": ["flat", "ball", "drill", "chamfer"], "description": "chamfer: any V tool (chamfer mill, countersink, spot drill); give its angle."},
+            "angle": {"type": "number", "exclusiveMinimum": 0, "exclusiveMaximum": 180, "description": "Drills and V tools: included point angle, degrees."},
+            "tip_d": {"type": "number", "minimum": 0, "description": "V tools: the flat across the tip, mm."},
             "diameter": {"type": "number", "exclusiveMinimum": 0, "description": "mm"},
             "flutes": {"type": "integer", "minimum": 1},
             "flute_len": {"type": "number", "exclusiveMinimum": 0, "description": "Cutting length, mm"},
@@ -88,7 +90,7 @@ fn catalog() -> Value {
             "out": {"type": "string", "description": "Absolute path for the G-code."},
             "tool_changes": {"type": "string", "enum": ["m6", "split"], "description": "m6 (default): one file with Tn M6 (gSender). split: one file per tool, named out_T1.nc and so on."},
             "ops": {"type": "array", "description": "Leave out to plan them from the part: face, bulk rough with the biggest flat, rest rough with smaller flats, waterline the walls, then a ball or flat finish, from the machine's tools with complete data for the material.", "items": {"type": "object", "required": ["kind", "tool"], "properties": {
-                "kind": {"type": "string", "enum": ["face", "rough", "waterline", "finish"]},
+                "kind": {"type": "string", "enum": ["face", "rough", "waterline", "finish", "drill", "bore", "chamfer", "contour"], "description": "drill: holes of the drill's size; bore: helical, holes bigger than the end mill; chamfer: countersinks of the V tool's angle; contour: cut out round the outline over the tabs."},
                 "shallow_only": {"type": "boolean", "description": "Finish: skip walls steeper than 45° (left to a waterline)."},
                 "tool": {"type": "string"},
                 "step_down": {"type": "number"}, "stepover": {"type": "number"}, "feed": {"type": "number"}, "plunge": {"type": "number"}, "rpm": {"type": "number"},
@@ -100,13 +102,16 @@ fn catalog() -> Value {
             "grip": {"type": "number", "description": "How far the jaws grip up from the stock bottom, mm. Required with jaws."},
             "safe_z": {"type": "number", "description": "Rapid clearance, mm. Default 5."},
             "res": {"type": "number", "description": "Heightmap cell, mm. Default 0.2."},
-            "tabs": {"type": "boolean", "description": "Leave holding tabs, sized to the part, where the cut sets it free."},
+            "tabs": {"description": "Hold the part where the cut sets it free. true: tabs sized to the part. Or {style: tabs|skin, per_side, width, height}: skin leaves a thin layer (height, default 0.3 mm) over the stock bottom instead.", "oneOf": [{"type": "boolean"}, {"type": "object", "properties": {"style": {"type": "string", "enum": ["tabs", "skin"]}, "per_side": {"type": "integer", "minimum": 1}, "width": {"type": "number"}, "height": {"type": "number"}}}]},
             "two_sided": {"type": "boolean", "description": "Cut to the part's middle, turn it over front to back (M0 pause, or a separate set of files), cut the rest."},
         }}},
     ])
 }
 
 fn load(name: &str) -> Result<Machine, String> {
+    if name == tools::LIBRARY {
+        return Ok(tools::library());
+    }
     tools::load_all().into_iter().find(|m| m.name == name).ok_or(format!("no machine named {name}: list_machines"))
 }
 
@@ -118,7 +123,7 @@ fn call(name: &str, a: &Value) -> Result<String, String> {
     let s = |k: &str| a.get(k).and_then(Value::as_str).ok_or(format!("missing {k}"));
     let f = |k: &str| a.get(k).and_then(Value::as_f64);
     match name {
-        "list_machines" => serde_json::to_string_pretty(&tools::load_all()).map_err(|e| e.to_string()),
+        "list_machines" => serde_json::to_string_pretty(&json!({"machines": tools::load_all(), "main_library": tools::library().tools})).map_err(|e| e.to_string()),
         "add_machine" => {
             let mut m = load(s("name")?).unwrap_or_else(|_| Machine::new(s("name").unwrap_or_default()));
             if let Some(fw) = a.get("firmware") {
@@ -145,6 +150,8 @@ fn call(name: &str, a: &Value) -> Result<String, String> {
                 flutes: a.get("flutes").and_then(Value::as_u64).map(|n| n as u32),
                 flute_len: f("flute_len"),
                 center_cutting: a.get("center_cutting").and_then(Value::as_bool),
+                angle: f("angle"),
+                tip_d: f("tip_d"),
                 cutting: a.get("cutting").map(|c| parse(c.clone(), "cutting")).transpose()?.unwrap_or_default(),
             };
             for c in &tool.cutting {
@@ -180,7 +187,7 @@ fn call(name: &str, a: &Value) -> Result<String, String> {
             let (found, skipped) = tools::import(&bytes)?;
             let changed = m.merge(found);
             save(&m)?;
-            Ok(format!("{changed} tools added or updated, {skipped} skipped (not flat or ball end mills)"))
+            Ok(format!("{changed} tools added or updated, {skipped} skipped (kinds SlicerCam does not cut with yet)"))
         }
         "slice" => slice(a),
         _ => Err(format!("unknown tool {name}")),
@@ -202,7 +209,7 @@ fn check(c: &Cutting) -> Result<(), String> {
 fn slice(a: &Value) -> Result<String, String> {
     let s = |k: &str| a.get(k).and_then(Value::as_str).ok_or(format!("missing {k}"));
     let triple = |k: &str| a.get(k).map(|v| serde_json::from_value::<[f64; 3]>(v.clone()).map_err(|e| format!("bad {k}: {e}"))).transpose();
-    let m = load(s("machine")?)?;
+    let m = tools::with_library(&load(s("machine")?)?, &tools::library());
     let model = crate::Model::open(std::path::Path::new(s("model")?))?;
     let size = model.size();
     let from_file = model.stock_from_file();
@@ -228,11 +235,10 @@ fn slice(a: &Value) -> Result<String, String> {
     };
     let f = |k: &str, d: f64| a.get(k).and_then(Value::as_f64).unwrap_or(d);
     let stock = crate::Stock { size: stock_size, part_at, jaws, grip, jaw_thickness: 15.0, jaw_overhang: 20.0, safe_z: f("safe_z", 5.0), res: f("res", 0.2) };
-    let part = model.placed(part_at);
-    let setup = cam::Setup { stock: stock_size, floor: crate::floor_of(&part, stock_size[2]), safe_z: stock.safe_z, res: stock.res };
+    let (part, setup) = model.job(&stock);
     let mut avoid = stock.jaw_tris();
     if let Some(s) = &model.setup {
-        avoid.extend_from_slice(&s.fixtures);
+        avoid.extend(s.holder.work(stock.size));
     }
     let material = s("material")?;
     let (ops, notes): (Vec<Op>, Vec<String>) = match a.get("ops") {
@@ -241,7 +247,13 @@ fn slice(a: &Value) -> Result<String, String> {
     };
     let passes = tools::resolve(&m, material, &ops)?;
     let flag = |k: &str| a.get(k).and_then(Value::as_bool).unwrap_or(false);
-    let sliced = crate::slice_job(&part, &avoid, &setup, passes, &model.name, flag("tabs"), flag("two_sided"))?;
+    // tabs: true for sizes from the part, or {style, per_side, width, height}
+    let tabs = match a.get("tabs") {
+        None | Some(Value::Bool(false)) => None,
+        Some(Value::Bool(true)) => Some(cam::TabOpts::default()),
+        Some(o) => Some(parse(o.clone(), "tabs")?),
+    };
+    let sliced = crate::slice_job(&part, &avoid, &setup, passes, &model.name, tabs, flag("two_sided"))?;
     let out = s("out")?;
     let written = if a.get("tool_changes").and_then(Value::as_str) == Some("split") {
         let stem = out.trim_end_matches(".nc");

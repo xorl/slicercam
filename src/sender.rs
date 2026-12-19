@@ -230,13 +230,21 @@ fn run(rx: Receiver<Msg>, mut w: Box<dyn Write + Send>, m: Arc<Mutex<Machine>>, 
 /// Load a job into gSender (Remote Mode on, at `host` or host:port, port 8000 by default): the
 /// machine port comes from gSender's own preferences, then the file goes to `POST /api/file`.
 /// gSender then runs it, tool changes (`M6`) included, from its own screen.
-pub fn gsender_upload(host: &str, name: &str, gcode: &str) -> Result<String, String> {
+/// Load a job into gSender, for the machine on `port` (the one a [`GWatch`] attached to), or the
+/// port gSender last used when there is no watch.
+pub fn gsender_upload(host: &str, name: &str, gcode: &str, port: Option<&str>) -> Result<String, String> {
     let host = if host.contains(':') { host.to_string() } else { format!("{host}:8000") };
-    let prefs = http(&host, "GET", "/api/preferences", "", &[])?;
-    let prefs: serde_json::Value = serde_json::from_slice(&prefs).map_err(|e| format!("gSender preferences: {e}"))?;
-    let state = prefs.get("state").unwrap_or(&prefs);
-    let port = state.pointer("/widgets/connection/port").and_then(|p| p.as_str()).filter(|p| !p.is_empty());
-    let port = port.ok_or("gSender has no machine port yet: connect to the machine in gSender first")?;
+    let port = match port {
+        Some(p) => p.to_string(),
+        None => {
+            let prefs = http(&host, "GET", "/api/preferences", "", &[])?;
+            let prefs: serde_json::Value = serde_json::from_slice(&prefs).map_err(|e| format!("gSender preferences: {e}"))?;
+            let state = prefs.get("state").unwrap_or(&prefs);
+            let port = state.pointer("/widgets/connection/port").and_then(|p| p.as_str()).filter(|p| !p.is_empty());
+            port.ok_or("gSender has no machine port yet: connect to the machine in gSender first")?.to_string()
+        }
+    };
+    let port = port.as_str();
     let boundary = format!("slicercam-{}", std::process::id());
     let name = name.replace(['"', '\r', '\n'], "");
     let mut body = format!("--{boundary}\r\nContent-Disposition: form-data; name=\"port\"\r\n\r\n{port}\r\n");
@@ -246,6 +254,193 @@ pub fn gsender_upload(host: &str, name: &str, gcode: &str) -> Result<String, Str
     bytes.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
     http(&host, "POST", "/api/file", &format!("multipart/form-data; boundary={boundary}"), &bytes)?;
     Ok(port.to_string())
+}
+
+/// What gSender says it is doing, as its own UI hears it.
+#[derive(Clone, Debug, Default)]
+pub struct GState {
+    pub connected: bool,
+    /// The machine port gSender has open, once attached to it.
+    pub port: Option<String>,
+    /// idle, running or paused.
+    pub workflow: String,
+    /// The controller's state: Idle, Run, Hold, Alarm…
+    pub active: String,
+    pub error: Option<String>,
+}
+
+impl GState {
+    /// Free to take a new job: attached to the machine, no job running or paused, not moving.
+    pub fn idle(&self) -> bool {
+        let busy = ["run", "hold", "jog", "home", "door", "check"].iter().any(|b| self.active.to_lowercase().starts_with(b));
+        self.connected && self.port.is_some() && self.workflow == "idle" && !busy
+    }
+}
+
+/// A watch on gSender over its Socket.IO WebSocket. It attaches to the port gSender already has
+/// open ('addclient'), so it never opens the machine itself and cannot get in gSender's way.
+pub struct GWatch {
+    pub state: Arc<Mutex<GState>>,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Drop for GWatch {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+impl GWatch {
+    pub fn start(host: &str) -> GWatch {
+        let host = if host.contains(':') { host.to_string() } else { format!("{host}:8000") };
+        let state = Arc::new(Mutex::new(GState { workflow: "idle".into(), ..Default::default() }));
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (st, sp) = (state.clone(), stop.clone());
+        std::thread::spawn(move || {
+            let r = gsender_watch(&host, &st, &sp);
+            let mut g = st.lock().unwrap();
+            g.connected = false;
+            if let Err(e) = r {
+                g.error = Some(e);
+            }
+        });
+        GWatch { state, stop }
+    }
+
+    pub fn state(&self) -> GState {
+        self.state.lock().unwrap().clone()
+    }
+}
+
+fn gsender_watch(host: &str, state: &Mutex<GState>, stop: &std::sync::atomic::AtomicBool) -> Result<(), String> {
+    use std::net::ToSocketAddrs;
+    let addr = host.to_socket_addrs().map_err(|e| format!("{host}: {e}"))?.next().ok_or(format!("{host}: no address"))?;
+    let mut s = std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(3)).map_err(|e| format!("gSender at {host}: {e}"))?;
+    let req = format!(
+        "GET /socket.io/?EIO=4&transport=websocket HTTP/1.1\r\nHost: {host}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: c2xpY2VyY2FtLXdhdGNoIQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+    );
+    s.write_all(req.as_bytes()).map_err(|e| e.to_string())?;
+    let mut head = Vec::new();
+    let mut b = [0u8; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        s.read_exact(&mut b).map_err(|e| format!("gSender handshake: {e}"))?;
+        head.push(b[0]);
+    }
+    if !String::from_utf8_lossy(&head).starts_with("HTTP/1.1 101") {
+        return Err("gSender did not take the connection: is Remote Mode on, at this address?".into());
+    }
+    s.set_read_timeout(Some(Duration::from_millis(500))).map_err(|e| e.to_string())?;
+    let mut buf: Vec<u8> = Vec::new();
+    let mut text: Vec<u8> = Vec::new(); // a message arriving in pieces
+    while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+        let mut chunk = [0u8; 8192];
+        match s.read(&mut chunk) {
+            Ok(0) => return Err("gSender closed the connection".into()),
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => continue,
+            Err(e) => return Err(format!("gSender: {e}")),
+        }
+        while let Some((fin, op, payload, used)) = ws_frame(&buf) {
+            buf.drain(..used);
+            match op {
+                0x8 => return Err("gSender closed the connection".into()),
+                0x9 => ws_send(&mut s, 0xA, &payload)?,
+                0x0 | 0x1 => {
+                    text.extend_from_slice(&payload);
+                    if !fin {
+                        continue;
+                    }
+                    let msg = String::from_utf8_lossy(&std::mem::take(&mut text)).to_string();
+                    for out in engine_io(&msg, state) {
+                        ws_send(&mut s, 0x1, out.as_bytes())?;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(())
+}
+
+/// One Engine.IO / Socket.IO message in, what to answer with out.
+fn engine_io(msg: &str, state: &Mutex<GState>) -> Vec<String> {
+    let mut g = state.lock().unwrap();
+    match msg.as_bytes().first() {
+        Some(b'0') => return vec!["40".into()],         // open: join the main namespace
+        Some(b'2') => return vec!["3".into()],          // ping
+        _ if msg.starts_with("40") => {
+            g.connected = true;
+            g.error = None;
+            return vec![r#"42["list"]"#.into()];
+        }
+        _ => {}
+    }
+    let Some(ev) = msg.strip_prefix("42").and_then(|j| serde_json::from_str::<serde_json::Value>(j).ok()) else { return Vec::new() };
+    let arg = |i: usize| ev.get(i).cloned().unwrap_or_default();
+    match ev.get(0).and_then(|e| e.as_str()).unwrap_or("") {
+        "serialport:list" => {
+            let open = (1..=3).flat_map(|i| arg(i).as_array().cloned().unwrap_or_default()).find(|p| p.get("inuse").and_then(|u| u.as_bool()) == Some(true));
+            match open.and_then(|p| p.get("port").and_then(|p| p.as_str()).map(String::from)) {
+                Some(port) if g.port.as_deref() != Some(&port) => {
+                    g.port = Some(port.clone());
+                    return vec![serde_json::json!(["addclient", port]).to_string().replacen('[', "42[", 1)];
+                }
+                Some(_) => {}
+                None => g.port = None,
+            }
+        }
+        "serialport:open" => return vec![r#"42["list"]"#.into()],
+        "serialport:close" => (g.port, g.workflow) = (None, "idle".into()),
+        "workflow:state" => g.workflow = arg(1).as_str().unwrap_or("idle").to_string(),
+        "controller:state" => g.active = arg(2).pointer("/status/activeState").and_then(|a| a.as_str()).unwrap_or("").to_string(),
+        _ => {}
+    }
+    Vec::new()
+}
+
+/// A whole WebSocket frame at the start of `b`: (fin, opcode, payload, bytes used).
+fn ws_frame(b: &[u8]) -> Option<(bool, u8, Vec<u8>, usize)> {
+    if b.len() < 2 {
+        return None;
+    }
+    let (fin, op, masked) = (b[0] & 0x80 != 0, b[0] & 0x0F, b[1] & 0x80 != 0);
+    let (len, mut at) = match b[1] & 0x7F {
+        126 => (u16::from_be_bytes([*b.get(2)?, *b.get(3)?]) as usize, 4),
+        127 => (u64::from_be_bytes(b.get(2..10)?.try_into().ok()?) as usize, 10),
+        n => (n as usize, 2),
+    };
+    let mask = if masked {
+        let m = b.get(at..at + 4)?.to_vec();
+        at += 4;
+        Some(m)
+    } else {
+        None
+    };
+    let mut payload = b.get(at..at + len)?.to_vec();
+    if let Some(m) = mask {
+        payload.iter_mut().enumerate().for_each(|(i, x)| *x ^= m[i % 4]);
+    }
+    Some((fin, op, payload, at + len))
+}
+
+/// A client's frame: always masked.
+fn ws_send(s: &mut impl Write, op: u8, payload: &[u8]) -> Result<(), String> {
+    let mask = [0x5c, 0x1a, 0xe3, 0x77];
+    let mut f = vec![0x80 | op];
+    match payload.len() {
+        n if n < 126 => f.push(0x80 | n as u8),
+        n if n < 65536 => {
+            f.push(0x80 | 126);
+            f.extend_from_slice(&(n as u16).to_be_bytes());
+        }
+        n => {
+            f.push(0x80 | 127);
+            f.extend_from_slice(&(n as u64).to_be_bytes());
+        }
+    }
+    f.extend_from_slice(&mask);
+    f.extend(payload.iter().enumerate().map(|(i, x)| x ^ mask[i % 4]));
+    s.write_all(&f).map_err(|e| format!("gSender: {e}"))
 }
 
 /// One HTTP/1.1 request; the response body on a 2xx.
@@ -291,6 +486,71 @@ fn unchunk(mut b: &[u8]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A fake gSender: the watch joins, lists ports, attaches to the open one, and follows the
+    /// job's state; a running job is not idle, a finished one is.
+    #[test]
+    fn watches_gsender() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let (go_idle_tx, go_idle) = channel::<()>();
+        let fake = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut head = Vec::new();
+            let mut b = [0u8; 1];
+            while !head.ends_with(b"\r\n\r\n") {
+                s.read_exact(&mut b).unwrap();
+                head.push(b[0]);
+            }
+            assert!(String::from_utf8_lossy(&head).contains("Upgrade: websocket"));
+            s.write_all(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n").unwrap();
+            // server frames are unmasked: write them by hand
+            let send = |s: &mut std::net::TcpStream, t: &str| {
+                let mut f = vec![0x81, t.len() as u8];
+                f.extend_from_slice(t.as_bytes());
+                s.write_all(&f).unwrap();
+            };
+            let mut buf = Vec::new();
+            let mut recv = |s: &mut std::net::TcpStream| loop {
+                if let Some((_, _, p, used)) = ws_frame(&buf) {
+                    buf.drain(..used);
+                    return String::from_utf8(p).unwrap();
+                }
+                let mut c = [0u8; 1024];
+                let n = s.read(&mut c).unwrap();
+                buf.extend_from_slice(&c[..n]);
+            };
+            send(&mut s, r#"0{"sid":"x","pingInterval":25000}"#);
+            assert_eq!(recv(&mut s), "40");
+            send(&mut s, r#"40{"sid":"y"}"#);
+            assert_eq!(recv(&mut s), r#"42["list"]"#);
+            send(&mut s, r#"42["serialport:list",[{"port":"/dev/cu.usb1","inuse":true}],[],[]]"#);
+            assert_eq!(recv(&mut s), r#"42["addclient","/dev/cu.usb1"]"#);
+            send(&mut s, r#"42["workflow:state","running"]"#);
+            send(&mut s, r#"42["controller:state","Grbl",{"status":{"activeState":"Run"}}]"#);
+            send(&mut s, "2");
+            assert_eq!(recv(&mut s), "3");
+            go_idle.recv().unwrap();
+            send(&mut s, r#"42["workflow:state","idle"]"#);
+            send(&mut s, r#"42["controller:state","Grbl",{"status":{"activeState":"Idle"}}]"#);
+            std::thread::sleep(Duration::from_millis(300));
+        });
+        let w = GWatch::start(&addr);
+        let until = |f: &dyn Fn(&GState) -> bool| {
+            let t = Instant::now();
+            while !f(&w.state()) {
+                assert!(t.elapsed() < Duration::from_secs(3), "{:?}", w.state());
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        until(&|g| g.active == "Run");
+        let g = w.state();
+        assert_eq!((g.port.as_deref(), g.workflow.as_str()), (Some("/dev/cu.usb1"), "running"));
+        assert!(!g.idle(), "a job is running: no sending");
+        go_idle_tx.send(()).unwrap();
+        until(&|g| g.idle());
+        fake.join().unwrap();
+    }
 
     /// A fake controller with a 64-byte buffer that acknowledges slowly: the sender must never
     /// hold more than 64 unacknowledged bytes there, and must deliver every job line in order.
@@ -350,7 +610,7 @@ mod tests {
             }
             seen
         });
-        let port = gsender_upload(&addr, "job.nc", "G0 X1\n").unwrap();
+        let port = gsender_upload(&addr, "job.nc", "G0 X1\n", None).unwrap();
         assert_eq!(port, "/dev/ttyUSB0");
         let seen = fake.join().unwrap();
         assert!(seen[0].starts_with("GET /api/preferences"));

@@ -43,6 +43,12 @@ pub struct Tool {
     /// Cutting length, mm: no pass may go deeper into material than this.
     #[serde(default)]
     pub flute_len: Option<f64>,
+    /// V tools and drills: included point angle, degrees.
+    #[serde(default)]
+    pub angle: Option<f64>,
+    /// V tools: the flat across the tip, mm.
+    #[serde(default)]
+    pub tip_d: Option<f64>,
     /// Cuts at its centre and may plunge; unknown counts as no, so it ramps in.
     #[serde(default)]
     pub center_cutting: Option<bool>,
@@ -56,18 +62,32 @@ impl Tool {
     /// waterline at finishing data), then a row for any operation.
     pub fn cutting_for(&self, material: &str, op: OpKind) -> Option<&Cutting> {
         let m = material.trim();
-        let kin = match op {
-            OpKind::Face => OpKind::Rough,
-            OpKind::Waterline => OpKind::Finish,
-            o => o,
+        // what each operation may borrow, in order, when it has no row of its own
+        let kin: &[OpKind] = match op {
+            OpKind::Face | OpKind::Bore | OpKind::Contour => &[OpKind::Rough],
+            OpKind::Waterline => &[OpKind::Finish, OpKind::Rough],
+            OpKind::Finish => &[OpKind::Rough],
+            _ => &[],
         };
         let pick = |mat: &str| {
             let of = |c: &&Cutting| if mat == ANY { c.material == ANY } else { c.material.eq_ignore_ascii_case(mat) };
-            let own = self.cutting.iter().filter(of).find(|c| c.op == Some(op));
-            let own = own.or_else(|| self.cutting.iter().filter(of).find(|c| c.op == Some(kin)));
+            let mut own = self.cutting.iter().filter(of).find(|c| c.op == Some(op));
+            for &k in kin {
+                own = own.or_else(|| self.cutting.iter().filter(of).find(|c| c.op == Some(k)));
+            }
             own.or_else(|| self.cutting.iter().filter(of).find(|c| c.op.is_none()))
         };
-        pick(m).or_else(|| pick(ANY))
+        let row = pick(m).or_else(|| pick(ANY))?;
+        // Raster roughing meets the material like a slot (the first row is full width): an
+        // adaptive row's thin stepover is the wrong fit, the tool's slotting row the right one.
+        if matches!(op, OpKind::Rough | OpKind::Bore)
+            && row.op == Some(OpKind::Rough)
+            && row.stepover.is_some_and(|s| s < 0.25 * self.diameter)
+            && let Some(slot) = self.cutting.iter().find(|c| c.op == Some(OpKind::Contour) && c.material.eq_ignore_ascii_case(&row.material))
+        {
+            return Some(slot);
+        }
+        Some(row)
     }
 }
 
@@ -162,10 +182,15 @@ pub fn resolve(m: &Machine, material: &str, ops: &[Op]) -> Result<Vec<Pass>, Str
             order.push(&op.tool);
         }
     }
+    // Cutouts come last whatever tool they use: after them the part hangs on its tabs.
+    let last = |o: &&Op| o.kind == OpKind::Contour;
+    let groups = order.iter().map(|name| (*name, ops.iter().filter(|o| o.tool == *name && !last(o)).collect::<Vec<_>>()));
+    let tail = ops.iter().filter(last).map(|o| (o.tool.as_str(), vec![o]));
     let mut passes = Vec::new();
-    for (no, name) in order.iter().enumerate() {
+    for (name, group) in groups.chain(tail) {
+        let no = order.iter().position(|n| *n == name).unwrap_or(0);
         let tool = m.tool(name).ok_or(format!("{} has no tool named {name}", m.name))?;
-        for op in ops.iter().filter(|o| o.tool == *name) {
+        for op in group {
             let row = tool.cutting_for(material, op.kind);
             let what = format!("{name}, {:?} in {}", op.kind, if material.trim().is_empty() { "(no material chosen)" } else { material });
             let need = |given: Option<f64>, from_row: Option<f64>, label: &str| {
@@ -178,12 +203,14 @@ pub fn resolve(m: &Machine, material: &str, ops: &[Op]) -> Result<Vec<Pass>, Str
                 tool: tool.kind,
                 d: tool.diameter,
                 flute_len: tool.flute_len,
-                center_cutting: tool.center_cutting == Some(true),
+                angle: tool.angle,
+                tip_d: tool.tip_d.unwrap_or(0.0),
+                center_cutting: matches!(tool.kind, ToolKind::Drill | ToolKind::Chamfer) || tool.center_cutting == Some(true),
                 ramp_angle: row.and_then(|r| r.ramp_angle),
                 shallow_only: op.shallow_only && op.kind == OpKind::Finish,
                 step_down: need(op.step_down, row.and_then(|r| r.step_down), "step-down")?,
                 // a waterline follows the walls: no stepover to it
-                stepover: if op.kind == OpKind::Waterline { op.stepover.unwrap_or(tool.diameter) } else { need(op.stepover, row.and_then(|r| r.stepover), "stepover")? },
+                stepover: if matches!(op.kind, OpKind::Waterline | OpKind::Drill | OpKind::Chamfer | OpKind::Contour) { op.stepover.unwrap_or(tool.diameter) } else { need(op.stepover, row.and_then(|r| r.stepover), "stepover")? },
                 leave: if matches!(op.kind, OpKind::Rough | OpKind::Face) { op.leave } else { 0.0 },
                 feed: need(op.feed, row.map(|r| r.feed), "feed")?,
                 plunge: need(op.plunge, row.and_then(|r| r.plunge), "plunge feed")?,
@@ -203,20 +230,35 @@ pub fn resolve(m: &Machine, material: &str, ops: &[Op]) -> Result<Vec<Pass>, Str
 
 /// Operations for `part` from the machine's own tools and their data for `material`, in the usual
 /// order: face; bulk rough with the biggest flat; rest rough with smaller flats where it does not
-/// reach; waterline the walls; then a ball over 3D surfaces, or a flat over the floors. A tool is
-/// only picked when its data for the material is complete. Also: notes on what was chosen and why.
+/// reach; drill and bore the holes; countersink; waterline the walls; a ball over 3D surfaces or
+/// a flat over the floors; and, when the part goes through the stock, cut it out round its
+/// outline. A tool is only picked when its data for the material is complete. Also: notes on what
+/// was chosen and why.
 pub fn auto_ops(m: &Machine, material: &str, part: &[Tri], avoid: &[Tri], setup: &Setup) -> Result<(Vec<Op>, Vec<String>), String> {
+    let known = m.materials();
+    let listed = if known.is_empty() { "none yet: add cutting data on the Tools tab".to_string() } else { known.join(", ") };
+    if material.trim().is_empty() {
+        return Err(format!("choose a material first; {}'s tools have data for: {listed}", m.name));
+    }
+    if !known.iter().any(|k| k.eq_ignore_ascii_case(material.trim())) && !m.tools.iter().flat_map(|t| &t.cutting).any(|c| c.material == ANY) {
+        return Err(format!("no tool on {} has data for {material}; it has data for: {listed}", m.name));
+    }
     let depth = -setup.floor;
+    let part_top = cam::top(part).unwrap_or(0.0);
     fn ready<'a>(m: &Machine, material: &str, depth: f64, t: &'a Tool, op: OpKind, stepover: bool) -> Option<&'a Cutting> {
         let r = t.cutting_for(material, op)?;
-        let enters = t.center_cutting == Some(true) || r.ramp_angle.is_some();
+        let enters = matches!(t.kind, ToolKind::Drill | ToolKind::Chamfer) || t.center_cutting == Some(true) || r.ramp_angle.is_some();
         let fits = t.flute_len.is_none_or(|l| l >= depth);
         let full = r.feed > 0.0 && r.rpm > 0.0 && r.rpm <= m.max_rpm && r.plunge.is_some() && r.step_down.is_some() && (!stepover || r.stepover.is_some());
         (enters && fits && full && t.diameter > 0.0).then_some(r)
     }
+    let ready_to = |d, t, op, stepover| ready(m, material, d, t, op, stepover);
     let ready = |t, op, stepover| ready(m, material, depth, t, op, stepover);
-    let mut flats: Vec<&Tool> = m.tools.iter().filter(|t| t.kind == ToolKind::Flat && ready(t, OpKind::Rough, true).is_some()).collect();
-    flats.sort_by(|a, b| b.diameter.total_cmp(&a.diameter));
+    fn by_size(mut v: Vec<&Tool>) -> Vec<&Tool> {
+        v.sort_by(|a, b| b.diameter.total_cmp(&a.diameter));
+        v
+    }
+    let flats = by_size(m.tools.iter().filter(|t| t.kind == ToolKind::Flat && ready(t, OpKind::Rough, true).is_some()).collect());
     let Some(&big) = flats.first() else {
         return Err(format!(
             "no flat end mill on {} has complete roughing data for {material} (feed, plunge, rpm, step-down, stepover; centre cutting or a ramp angle) and reaches {depth:.1} mm deep",
@@ -225,24 +267,74 @@ pub fn auto_ops(m: &Machine, material: &str, part: &[Tri], avoid: &[Tri], setup:
     };
     let op = |kind, t: &Tool, leave| Op { kind, tool: t.name.clone(), step_down: None, stepover: None, feed: None, plunge: None, rpm: None, leave, shallow_only: false };
     let (mut ops, mut notes) = (Vec::new(), Vec::new());
-    if cam::top(part).is_some_and(|t| t < -0.01) {
-        ops.push(op(OpKind::Face, big, 0.0));
+    // Facing skims the top; more than that is roughing's work.
+    if part_top < -1.0 - 1e-9 {
+        notes.push(format!("no facing: the part top is {:.2} mm down, so roughing takes it", -part_top));
+    } else if part_top < -0.01 {
+        // the biggest flat with data that reaches the part top: a face mill if there is one
+        let facer = by_size(m.tools.iter().filter(|t| t.kind == ToolKind::Flat && ready_to(-part_top, t, OpKind::Face, true).is_some()).collect());
+        let f = facer.first().copied().unwrap_or(big);
+        ops.push(op(OpKind::Face, f, 0.0));
+        notes.push(format!("facing {:.2} mm off the top with {}", -part_top, f.name));
     }
     ops.push(op(OpKind::Rough, big, 0.3));
     notes.push(format!("bulk roughing with {}, the biggest flat with data, leaving 0.3 mm", big.name));
     // Rest machining: each smaller flat that gets into a useful share more of the part.
     let reach = |kind, d| cam::unreached(part, avoid, setup, kind, d, 0.15);
     let (mut missed, mut smallest) = (reach(ToolKind::Flat, big.diameter), big);
+    // ponytail: at most two rest tools, each well smaller than the last; more rarely pays its tool change
+    let mut rests = 0;
     for &t in &flats[1..] {
-        if missed < 0.005 {
-            break;
+        if missed < 0.01 || rests == 2 || t.diameter > 0.7 * smallest.diameter {
+            continue;
         }
         let now = reach(ToolKind::Flat, t.diameter);
-        if missed - now > 0.005 {
+        if missed - now > 0.01 {
+            rests += 1;
             ops.push(op(OpKind::Rough, t, 0.1));
             notes.push(format!("rest roughing with {}: reaches {:.1}% more of the stock area, leaving 0.1 mm", t.name, (missed - now) * 100.0));
             (missed, smallest) = (now, t);
         }
+    }
+    // Holes: a drill of their size if there is one, else bored with the biggest flat that fits.
+    let drills: Vec<&Tool> = m.tools.iter().filter(|t| t.kind == ToolKind::Drill && ready(t, OpKind::Drill, false).is_some()).collect();
+    let mut used_drills: Vec<&Tool> = Vec::new();
+    let mut bore_with: Vec<&Tool> = Vec::new();
+    for h in &setup.holes {
+        if let Some(&d) = drills.iter().find(|d| (d.diameter - h.d).abs() <= 0.05) {
+            if !used_drills.iter().any(|u| u.name == d.name) {
+                used_drills.push(d);
+            }
+        } else if let Some(&t) = flats.iter().find(|t| t.diameter + 0.1 <= h.d && ready(t, OpKind::Bore, true).is_some()) {
+            if !bore_with.iter().any(|u| u.name == t.name) {
+                bore_with.push(t);
+            }
+        } else {
+            notes.push(format!("no drill or end mill for the {:.2} mm hole at X{:.1} Y{:.1}", h.d, h.at[0], h.at[1]));
+        }
+    }
+    for d in &used_drills {
+        ops.push(op(OpKind::Drill, d, 0.0));
+    }
+    // A bigger flat bores the holes it fits first; a smaller one then only what is left.
+    bore_with.sort_by(|a, b| b.diameter.total_cmp(&a.diameter));
+    for t in &bore_with {
+        ops.push(op(OpKind::Bore, t, 0.0));
+    }
+    if !setup.holes.is_empty() {
+        notes.push(format!("{} holes: {} drilled, the rest bored", setup.holes.len(), setup.holes.iter().filter(|h| drills.iter().any(|d| (d.diameter - h.d).abs() <= 0.05)).count()));
+    }
+    // Countersinks: a V tool of their angle.
+    let mut sinks: Vec<&Tool> = Vec::new();
+    for c in &setup.cones {
+        match m.tools.iter().find(|t| t.kind == ToolKind::Chamfer && t.angle.is_some_and(|a| (a / 2.0 - c.half_angle).abs() <= 1.0) && ready(t, OpKind::Chamfer, false).is_some()) {
+            Some(t) if !sinks.iter().any(|s| s.name == t.name) => sinks.push(t),
+            Some(_) => {}
+            None => notes.push(format!("no {:.0}° V tool with data: the countersink at X{:.1} Y{:.1} is left", 2.0 * c.half_angle, c.at[0], c.at[1])),
+        }
+    }
+    for t in &sinks {
+        ops.push(op(OpKind::Chamfer, t, 0.0));
     }
     let walls = ready(smallest, OpKind::Waterline, false).is_some();
     if walls {
@@ -251,8 +343,7 @@ pub fn auto_ops(m: &Machine, material: &str, part: &[Tri], avoid: &[Tri], setup:
         notes.push(format!("no waterline on the walls: {} has no finishing data for {material}", smallest.name));
     }
     let sloped = cam::shape(part).sloped;
-    let mut balls: Vec<&Tool> = m.tools.iter().filter(|t| t.kind == ToolKind::Ball && ready(t, OpKind::Finish, false).is_some()).collect();
-    balls.sort_by(|a, b| b.diameter.total_cmp(&a.diameter));
+    let balls = by_size(m.tools.iter().filter(|t| t.kind == ToolKind::Ball && ready(t, OpKind::Finish, false).is_some()).collect());
     if sloped > 0.1 && !balls.is_empty() {
         // The biggest ball that keeps (nearly) all the detail the smallest one does.
         let misses: Vec<f64> = balls.iter().map(|t| cam::unreached(part, avoid, setup, ToolKind::Ball, t.diameter, 0.05)).collect();
@@ -273,7 +364,15 @@ pub fn auto_ops(m: &Machine, material: &str, part: &[Tri], avoid: &[Tri], setup:
     } else {
         notes.push(format!("no finishing pass: no flat has finishing data for {material}"));
     }
-    notes.push("drilling, boring and chamfers are not generated yet".into());
+    // Through the stock: cut it out last, with a flat that has slotting (or roughing) data.
+    if setup.floor <= -setup.stock[2] + 0.01 {
+        let cutter = flats.iter().find(|t| t.cutting_for(material, OpKind::Contour).is_some_and(|r| r.op == Some(OpKind::Contour))).copied().unwrap_or(big);
+        ops.push(op(OpKind::Contour, cutter, 0.0));
+        notes.push(format!("cut out round the outline with {}, over the tabs", cutter.name));
+    }
+    if !ops.iter().any(|o| o.kind == OpKind::Drill) && setup.holes.is_empty() {
+        notes.push("no round holes found (they come from the exact faces of STEP and similar files)".into());
+    }
     Ok((ops, notes))
 }
 
@@ -295,7 +394,27 @@ fn file_of(name: &str) -> PathBuf {
 }
 
 /// Every saved machine, by name.
+/// The tool library every machine shares, kept as a machine file of this name with tools only.
+pub const LIBRARY: &str = "Main library";
+
+/// The shared library, empty when there is none yet.
+pub fn library() -> Machine {
+    read_all().into_iter().find(|m| m.name == LIBRARY).unwrap_or_else(|| Machine::new(LIBRARY))
+}
+
+/// `m` with the shared library's tools added; the machine's own win on a name clash.
+pub fn with_library(m: &Machine, lib: &Machine) -> Machine {
+    let mut k = m.clone();
+    k.tools.extend(lib.tools.iter().filter(|t| m.tool(&t.name).is_none()).cloned());
+    k
+}
+
+/// Every machine; the shared library is not one.
 pub fn load_all() -> Vec<Machine> {
+    read_all().into_iter().filter(|m| m.name != LIBRARY).collect()
+}
+
+fn read_all() -> Vec<Machine> {
     let mut all: Vec<Machine> = std::fs::read_dir(dir())
         .into_iter()
         .flatten()
@@ -362,13 +481,25 @@ fn num(v: Option<&Value>) -> Option<f64> {
 /// A bull nose runs as a flat end: its rounded corners only leave material, never gouge.
 fn fusion(t: &Value) -> Option<Tool> {
     let kind = match t.get("type")?.as_str()? {
-        "flat end mill" | "bull nose end mill" => ToolKind::Flat,
+        "flat end mill" | "bull nose end mill" | "face mill" => ToolKind::Flat,
         "ball end mill" => ToolKind::Ball,
+        "drill" => ToolKind::Drill,
+        "chamfer mill" | "counter sink" | "spot drill" => ToolKind::Chamfer,
         _ => return None,
     };
     let k = if t.get("unit").and_then(Value::as_str) == Some("inches") { 25.4 } else { 1.0 };
     let g = t.get("geometry")?;
     let diameter = num(g.get("DC"))? * k;
+    // A chamfer mill states its taper from the axis; the rest their included point angle.
+    let angle = match t.get("type")?.as_str()? {
+        "chamfer mill" => num(g.get("TA")).map(|a| 2.0 * a),
+        "drill" | "counter sink" | "spot drill" => num(g.get("SIG")),
+        _ => None,
+    }
+    .filter(|a| *a > 0.0 && *a < 180.0);
+    if kind == ToolKind::Chamfer && angle.is_none() {
+        return None;
+    }
     // Each preset is a row; its material is the preset's own category, "all" being any.
     let cutting = t
         .pointer("/start-values/presets")
@@ -376,15 +507,32 @@ fn fusion(t: &Value) -> Option<Tool> {
         .into_iter()
         .flatten()
         .filter_map(|p| {
+            // "Aluminum - Roughing", "6061 Dry - Adaptive/HSM (machine)": the material before the
+            // dash when the preset names none itself, the purpose after it.
+            let full = p.get("name").and_then(Value::as_str).unwrap_or("");
+            let (before, after) = full.split_once(" - ").map_or(("", full), |(a, b)| (a.trim(), b));
             let query = p.pointer("/material/query").and_then(Value::as_str).unwrap_or("").trim();
             let material = match p.pointer("/material/category").and_then(Value::as_str) {
                 _ if !query.is_empty() => query.to_string(),
+                _ if !before.is_empty() => before.to_string(),
                 None | Some("all") | Some("") => ANY.to_string(),
                 Some(c) => c.to_string(),
             };
-            // "Aluminum - Roughing": the purpose after the dash; slotting serves any operation.
-            let name = p.get("name").and_then(Value::as_str).unwrap_or("").to_lowercase();
-            let op = if name.ends_with("roughing") { Some(OpKind::Rough) } else if name.ends_with("finishing") { Some(OpKind::Finish) } else { None };
+            let name = after.to_lowercase();
+            let has = |w: &[&str]| w.iter().any(|w| name.contains(w));
+            let op = if has(&["roughing", "adaptive", "hsm", "pocket"]) {
+                Some(OpKind::Rough)
+            } else if has(&["finishing"]) {
+                Some(OpKind::Finish)
+            } else if has(&["slot", "contour"]) {
+                Some(OpKind::Contour)
+            } else if has(&["facing", "surfacing"]) {
+                Some(OpKind::Face)
+            } else if has(&["drill"]) && kind == ToolKind::Drill {
+                Some(OpKind::Drill)
+            } else {
+                None
+            };
             let on = |b: bool, key: &str| if b { num(p.get(key)).map(|v| v * k) } else { None };
             Some(Cutting {
                 material,
@@ -404,6 +552,8 @@ fn fusion(t: &Value) -> Option<Tool> {
         diameter,
         flutes: num(g.get("NOF")).map(|n| n as u32),
         flute_len: num(g.get("LCF")).map(|l| l * k),
+        angle,
+        tip_d: num(g.get("tip-diameter")).map(|d| d * k),
         center_cutting: None,
         cutting,
     })
@@ -447,8 +597,8 @@ fn camcraft(r: &Value) -> Option<Tool> {
         diameter: num(d.get("diameter"))?,
         flutes: num(d.get("flutes")).map(|n| n as u32),
         flute_len: num(d.get("flute_len")),
-        center_cutting: None,
         cutting,
+        ..Default::default()
     })
 }
 
@@ -485,6 +635,18 @@ mod tests {
         assert_eq!(tools[0].cutting_for("softwood", OpKind::Rough).unwrap().step_down, Some(3.0));
         assert_eq!(tools[0].cutting_for("oak", OpKind::Finish).unwrap().feed, 900.0, "CamCraft's own default row");
         assert!(import(br#"{"tools":[]}"#).is_err());
+
+        // purpose and material from the preset name; raster roughing takes the slot row over a thin adaptive one
+        let presets = br#"{"data":[{"type":"flat end mill","unit":"millimeters","description":"3mm","geometry":{"DC":3,"LCF":12},
+             "start-values":{"presets":[
+               {"name":"6061 Dry - Adaptive/HSM (M)","n":18000,"v_f":860,"v_f_plunge":220,"material":{"category":"all","query":""},"use-stepdown":true,"stepdown":0.5,"use-stepover":true,"stepover":0.2,"ramp-angle":2},
+               {"name":"6061 Dry - Slot/Contour (M)","n":18000,"v_f":640,"v_f_plunge":160,"material":{"category":"all","query":""},"use-stepdown":true,"stepdown":0.3,"use-stepover":true,"stepover":1.2,"ramp-angle":2}]}}]}"#;
+        let t = &import(presets).unwrap().0[0];
+        assert_eq!(t.cutting[0].material, "6061 Dry");
+        assert_eq!((t.cutting[0].op, t.cutting[1].op), (Some(OpKind::Rough), Some(OpKind::Contour)));
+        assert_eq!(t.cutting[0].ramp_angle, Some(2.0));
+        assert_eq!(t.cutting_for("6061 dry", OpKind::Rough).unwrap().feed, 640.0, "slot data for raster roughing");
+        assert_eq!(t.cutting_for("6061 dry", OpKind::Finish).unwrap().feed, 860.0, "finishing borrows the adaptive row");
     }
 
     /// A block with a narrow slot: face, rough with the 6 mm, rest with the 2 mm in the slot,
@@ -495,7 +657,7 @@ mod tests {
         let row = |op| Cutting { material: "oak".into(), op, feed: 1000.0, plunge: Some(300.0), rpm: 18000.0, step_down: Some(1.0), stepover: Some(1.0), ..Default::default() };
         let tool = |name: &str, d| Tool { name: name.into(), diameter: d, center_cutting: Some(true), cutting: vec![row(Some(OpKind::Rough)), row(Some(OpKind::Finish))], ..Default::default() };
         m.tools = vec![tool("2mm", 2.0), tool("6mm", 6.0)];
-        let setup = Setup { stock: [30.0, 20.0, 8.0], floor: -6.0, safe_z: 5.0, res: 0.4 };
+        let setup = Setup { stock: [30.0, 20.0, 8.0], floor: -6.0, safe_z: 5.0, res: 0.4, ..Default::default() };
         let mut part = cam::box_tris([2.0, 2.0, -6.0], [13.0, 18.0, -1.0]);
         part.extend(cam::box_tris([16.0, 2.0, -6.0], [28.0, 18.0, -1.0])); // a 3 mm slot between
         let (ops, notes) = auto_ops(&m, "oak", &part, &[], &setup).unwrap();
@@ -516,6 +678,10 @@ mod tests {
         let p = resolve(&m, "Oak", &ops).unwrap();
         let got: Vec<_> = p.iter().map(|p| (p.tool_name.as_str(), p.tool_no, p.op, p.feed)).collect();
         assert_eq!(got, [("6mm", 1, OpKind::Rough, 1500.0), ("6mm", 1, OpKind::Finish, 1000.0), ("3mm", 2, OpKind::Rough, 1500.0)]);
+        // a cutout stays last, even with a tool used before it
+        let cut = [op(OpKind::Contour, "6mm"), op(OpKind::Rough, "6mm"), op(OpKind::Rough, "3mm")];
+        let got: Vec<_> = resolve(&m, "oak", &cut).unwrap().iter().map(|p| (p.op, p.tool_no)).collect();
+        assert_eq!(got, [(OpKind::Rough, 1), (OpKind::Rough, 2), (OpKind::Contour, 1)]);
         let e = resolve(&m, "aluminium", &ops).unwrap_err();
         assert!(e.contains("no step-down"), "{e}");
         m.max_rpm = 12000.0;
