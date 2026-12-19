@@ -164,6 +164,30 @@ pub struct Setup {
     pub safe_z: f64,
     /// Heightmap cell size: smaller is truer and slower.
     pub res: f64,
+    /// Where planning has got to, for a progress bar.
+    pub progress: Option<Tracker>,
+}
+
+/// Planning progress: `done` runs from `base` to `base + span` over one plan, so a caller
+/// making several plans gives each its share.
+#[derive(Default)]
+pub struct Progress {
+    pub done: f32,
+    pub what: String,
+    pub base: f32,
+    pub span: f32,
+}
+pub type Tracker = std::sync::Arc<std::sync::Mutex<Progress>>;
+
+impl Setup {
+    fn tell(&self, frac: f64, what: impl FnOnce() -> String) {
+        if let Some(t) = &self.progress
+            && let Ok(mut p) = t.lock()
+        {
+            p.done = p.base + frac.clamp(0.0, 1.0) as f32 * p.span;
+            p.what = what();
+        }
+    }
 }
 
 /// How far above material the tool stops its rapids, mm.
@@ -594,6 +618,7 @@ pub fn plan(part: &[Tri], avoid: &[Tri], setup: &Setup, passes: &[Pass]) -> Resu
             return Err(format!("{} does not cut at its centre and has no ramp angle (0-90°) to enter material with", p.tool_name));
         }
     }
+    setup.tell(0.0, || "Mapping the part and what holds it".into());
     let (lo, hi) = grid(setup.stock, passes.iter().map(|p| p.d).fold(0.0, f64::max), res);
     let part_map = Heightmap::of(part, lo, hi, res, setup.floor);
     let obstacles = Heightmap::of(part, lo, hi, res, setup.floor).with(&Heightmap::of(avoid, lo, hi, res, setup.floor).grown());
@@ -609,7 +634,10 @@ pub fn plan(part: &[Tri], avoid: &[Tri], setup: &Setup, passes: &[Pass]) -> Resu
     let mut path = Path { moves: Vec::new() };
     let mut warnings = Vec::new();
     let mut layer = 0;
+    // ponytail: each pass weighs the same on the bar; weigh by area x depth if it lies too much
+    let of = passes.len().max(1) as f64;
     for (n, p) in passes.iter().enumerate() {
+        setup.tell(n as f64 / of, || format!("{}: {:?}", p.tool_name, p.op));
         let cutter = match (p.tool, p.angle) {
             (ToolKind::Chamfer, Some(a)) => Cutter::vee(p.d, a, p.tip_d, res),
             _ => Cutter::new(p.tool, p.d, res),
@@ -628,6 +656,7 @@ pub fn plan(part: &[Tri], avoid: &[Tri], setup: &Setup, passes: &[Pass]) -> Resu
                     let mut z = 0.0;
                     while z > bottom + 1e-9 {
                         z = (z - p.step_down).max(bottom);
+                        setup.tell((n as f64 + z / bottom.min(-1e-9)) / of, || format!("{}: {:?} at Z {z:.2}", p.tool_name, p.op));
                         // Runs: where the tool fits at this depth and stock is still there.
                         let mut runs: Vec<(usize, [f64; 3], [f64; 3])> = Vec::new();
                         for (r, &y) in ys.iter().enumerate() {
@@ -909,6 +938,7 @@ pub fn plan(part: &[Tri], avoid: &[Tri], setup: &Setup, passes: &[Pass]) -> Resu
             }
         }
     }
+    setup.tell(1.0, || "Writing G-code".into());
     Ok(Plan { moves: path.moves, warnings })
 }
 

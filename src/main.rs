@@ -113,7 +113,7 @@ fn classify(bodies: Vec<io::Body>) -> Option<(Vec<io::Body>, FileSetup)> {
         }
     }
     let roles = format!("stock: body {}; part: {}; holding: {}", s + 1, parts.join(", "), if held.is_empty() { "none".into() } else { held.join(", ") });
-    Some((part, FileSetup { stock, holder: Holder { name: String::new(), tris: fixtures, seat: stock.0 }, roles }))
+    Some((part, FileSetup { stock, holder: Holder { name: String::new(), path: Default::default(), tris: fixtures, seat: stock.0 }, roles }))
 }
 
 pub struct Dxf {
@@ -161,6 +161,7 @@ impl Model {
             floor: floor_of(&part, stock.size[2]),
             safe_z: stock.safe_z,
             res: stock.res,
+            progress: None,
         };
         (part, setup)
     }
@@ -196,7 +197,7 @@ pub fn floor_of(part: &[Tri], stock_z: f64) -> f64 {
     part.iter().flatten().map(|p| p[2]).fold(0.0, f64::min).max(-stock_z)
 }
 
-#[derive(Clone, Copy, PartialEq, Debug)]
+#[derive(Clone, Copy, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
 pub enum Side {
     Front,
     Back,
@@ -206,6 +207,7 @@ pub enum Side {
 
 /// Where the part sits in the stock, and what holds the stock: everything that holds it is
 /// somewhere the tool must not go.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct Stock {
     pub size: [f64; 3],
     /// Part's lowest X/Y corner from the stock's front-left, and its top below the stock top.
@@ -255,6 +257,24 @@ impl Stock {
     }
 }
 
+/// A job saved as a `.scjob` file: what to open and every setting made for it.
+/// ponytail: absolute file paths; make them relative to the job if jobs move between machines
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Project {
+    model: Option<std::path::PathBuf>,
+    /// A DXF's depth and whether its outlines are pockets.
+    dxf: Option<(f64, bool)>,
+    stock: Stock,
+    /// The vise file and the stock's corner in it.
+    vise: Option<(std::path::PathBuf, [f64; 3])>,
+    machine: String,
+    material: String,
+    ops: Vec<Op>,
+    tabs: bool,
+    tab_opts: cam::TabOpts,
+    two_sided: bool,
+}
+
 fn vises_file() -> std::path::PathBuf {
     tools::dir().with_file_name("vises.json")
 }
@@ -263,6 +283,8 @@ fn vises_file() -> std::path::PathBuf {
 #[derive(Clone)]
 pub struct Holder {
     pub name: String,
+    /// The file it came from, for saving in a project.
+    pub path: std::path::PathBuf,
     /// In the model's own frame.
     pub tris: Vec<Tri>,
     /// The stock's front-left-bottom corner, in the model's frame.
@@ -276,11 +298,11 @@ impl Holder {
         let name = path.file_stem().map_or("vise".into(), |s| s.to_string_lossy().into_owned());
         let bodies = io::load_bodies(path).map_err(|e| format!("Could not open {}: {e}", path.display()))?;
         if let Some((_, s)) = classify(bodies.clone()) {
-            return Ok(Holder { name, ..s.holder });
+            return Ok(Holder { name, path: path.into(), ..s.holder });
         }
         let tris: Vec<Tri> = bodies.into_iter().flat_map(|b| b.tris).collect();
         let (lo, hi) = bbox(&tris);
-        let mut h = Holder { name, tris, seat: [(lo[0] + hi[0] - size[0]) / 2.0, (lo[1] + hi[1] - size[1]) / 2.0, hi[2]] };
+        let mut h = Holder { name, path: path.into(), tris, seat: [(lo[0] + hi[0] - size[0]) / 2.0, (lo[1] + hi[1] - size[1]) / 2.0, hi[2]] };
         h.drop(size);
         Ok(h)
     }
@@ -410,6 +432,7 @@ struct App {
     ops: Vec<Op>,
     stock: Stock,
     model: Option<Model>,
+    model_path: Option<std::path::PathBuf>,
     /// The vise or fixture, and the vise files used before.
     holder: Option<Holder>,
     vises: Vec<std::path::PathBuf>,
@@ -417,7 +440,12 @@ struct App {
     placing_jaws: bool,
     sliced: Option<Sliced>,
     slicing: Option<Receiver<Result<Sliced, String>>>,
+    progress: cam::Tracker,
     show_layers: u32,
+    /// Playback: how many moves are drawn, whether they are running, and how fast (mm/s).
+    shown: usize,
+    playing: bool,
+    play_rate: f64,
     view: view::View,
     dirty: bool,
     fit: bool,
@@ -479,12 +507,17 @@ impl Default for App {
             stock: Stock { size: [100.0, 100.0, 20.0], part_at: [5.0, 5.0, 0.0], jaws: Vec::new(), grip: 5.0, jaw_thickness: 15.0, jaw_overhang: 20.0, safe_z: 5.0, res: 0.2 },
             model: None,
             holder: None,
+            model_path: None,
             vises: std::fs::read(vises_file()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default(),
             seating: false,
             placing_jaws: false,
             sliced: None,
             slicing: None,
+            progress: cam::Tracker::default(),
             show_layers: 0,
+            shown: usize::MAX,
+            playing: false,
+            play_rate: 100.0,
             view: view::View::default(),
             dirty: true,
             fit: true,
@@ -552,11 +585,35 @@ impl eframe::App for App {
                         self.say(Level::Warning, w);
                     }
                     (self.show_layers, self.sliced, self.slicing, self.tab, self.dirty, self.next_program) = (s.layers, Some(s), None, Tab::Preview, true, 0);
+                    (self.shown, self.playing) = (usize::MAX, false);
                 }
                 Ok(Err(e)) => (self.error, self.slicing) = (Some(e), None),
-                Err(std::sync::mpsc::TryRecvError::Empty) => ui.ctx().request_repaint(),
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    let (done, what) = self.progress.lock().map(|p| (p.done, p.what.clone())).unwrap_or_default();
+                    egui::Modal::new(egui::Id::new("slicing")).show(ui.ctx(), |ui| {
+                        ui.set_width(420.0);
+                        ui.heading("Slicing");
+                        ui.add(egui::ProgressBar::new(done).show_percentage());
+                        ui.label(what);
+                    });
+                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
+                }
                 Err(_) => (self.error, self.slicing) = (Some("slicing failed".into()), None),
             }
+        }
+        if self.playing
+            && let Some(s) = &self.sliced
+        {
+            // ponytail: whole moves only, so a long rapid lands in one frame
+            let mut budget = self.play_rate * ui.input(|i| i.stable_dt) as f64;
+            while budget > 0.0 && self.shown < s.moves.len() {
+                let (a, b) = (s.moves[self.shown.max(1) - 1].p, s.moves[self.shown].p);
+                budget -= ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt();
+                self.shown += 1;
+            }
+            self.playing = self.shown < s.moves.len();
+            self.dirty = true;
+            ui.ctx().request_repaint();
         }
         if self.link.is_some() || self.gwatch.is_some() {
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
@@ -798,6 +855,23 @@ impl App {
     }
 
     fn prepare(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            if ui.button("Open project…").clicked()
+                && let Some(path) = rfd::FileDialog::new().add_filter("SlicerCam job", &["scjob"]).pick_file()
+                && let Err(e) = self.load_project(&path)
+            {
+                self.error = Some(e);
+            }
+            if ui.add_enabled(self.model_path.is_some(), egui::Button::new("Save project…")).clicked() {
+                let name = self.model.as_ref().map_or("job".to_string(), |m| m.name.clone());
+                if let Some(path) = rfd::FileDialog::new().add_filter("SlicerCam job", &["scjob"]).set_file_name(format!("{name}.scjob")).save_file() {
+                    match self.save_project(&path) {
+                        Ok(()) => self.note = Some(format!("saved {}", path.display())),
+                        Err(e) => self.error = Some(e),
+                    }
+                }
+            }
+        });
         ui.heading("Part");
         if ui.button("Open model…").clicked()
             && let Some(path) = rfd::FileDialog::new().add_filter("Models", &["stl", "step", "stp", "iges", "igs", "obj", "3mf", "glb", "gltf", "dxf"]).pick_file()
@@ -1068,6 +1142,29 @@ impl App {
         ui.heading("Layers");
         if ui.add(egui::Slider::new(&mut self.show_layers, 0..=s.layers).text("shown")).changed() {
             self.dirty = true;
+        }
+        ui.separator();
+        ui.heading("Play");
+        let n = s.moves.len();
+        ui.horizontal(|ui| {
+            if ui.button(if self.playing { "Pause" } else { "Play" }).clicked() {
+                if !self.playing && self.shown >= n {
+                    self.shown = 0;
+                }
+                self.playing = !self.playing;
+            }
+            if ui.button("Show all").clicked() {
+                (self.playing, self.shown, self.dirty) = (false, usize::MAX, true);
+            }
+        });
+        let mut at = self.shown.min(n);
+        if ui.add(egui::Slider::new(&mut at, 0..=n).text("moves")).changed() {
+            (self.shown, self.playing, self.dirty) = (at, false, true);
+        }
+        ui.add(egui::Slider::new(&mut self.play_rate, 5.0..=5000.0).logarithmic(true).text("mm/s"));
+        if let Some(m) = s.moves.get(at.max(1) - 1).filter(|_| at < n) {
+            let p = &s.passes[m.pass];
+            ui.small(format!("{}: {}, Z {:.2}", p.tool_name, op_label(p.op), m.p[2]));
         }
         ui.separator();
         let (cut, rapid, min) = cam::stats(&s.moves, &s.passes, self.machine().rapid_rate);
@@ -1439,6 +1536,54 @@ impl App {
         });
     }
 
+    fn project(&self) -> Project {
+        Project {
+            model: self.model_path.clone(),
+            dxf: self.model.as_ref().and_then(|m| m.dxf.as_ref()).map(|d| (d.depth, d.pockets)),
+            stock: self.stock.clone(),
+            vise: self.holder.as_ref().map(|h| (h.path.clone(), h.seat)),
+            machine: self.machine().name.clone(),
+            material: self.material.clone(),
+            ops: self.ops.clone(),
+            tabs: self.tabs,
+            tab_opts: self.tab_opts,
+            two_sided: self.two_sided,
+        }
+    }
+
+    fn save_project(&self, path: &Path) -> Result<(), String> {
+        let json = serde_json::to_vec_pretty(&self.project()).map_err(|e| e.to_string())?;
+        std::fs::write(path, json).map_err(|e| format!("Could not save {}: {e}", path.display()))
+    }
+
+    /// Opens the model, then puts back every setting the project saved over what the model set.
+    fn load_project(&mut self, path: &Path) -> Result<(), String> {
+        let bytes = std::fs::read(path).map_err(|e| format!("Could not open {}: {e}", path.display()))?;
+        let p: Project = serde_json::from_slice(&bytes).map_err(|e| format!("{} is not a SlicerCam job: {e}", path.display()))?;
+        if let Some(model) = &p.model {
+            self.open_part(model);
+            self.error.take().map_or(Ok(()), Err)?;
+        }
+        if let (Some(m), Some((depth, pockets))) = (&mut self.model, p.dxf)
+            && let Some(d) = &mut m.dxf
+        {
+            (d.depth, d.pockets) = (depth, pockets);
+            m.raw = io::extrude(&d.loops, depth, pockets, 0.1);
+        }
+        self.stock = p.stock;
+        self.holder = match p.vise {
+            Some((vise, seat)) => Some(Holder { seat, ..Holder::open(&vise, self.stock.size)? }),
+            None => None,
+        };
+        match self.machines.iter().position(|m| m.name == p.machine) {
+            Some(i) => self.current = i,
+            None => self.note = Some(format!("the job was set up for machine {}, which is not here: using {}", p.machine, self.machine().name)),
+        }
+        (self.material, self.ops, self.tabs, self.tab_opts, self.two_sided) = (p.material, p.ops, p.tabs, p.tab_opts, p.two_sided);
+        (self.sliced, self.dirty, self.fit) = (None, true, true);
+        Ok(())
+    }
+
     fn open_part(&mut self, path: &Path) {
         match Model::open(path) {
             Ok(m) => {
@@ -1446,9 +1591,10 @@ impl App {
                 (self.stock.size, self.stock.part_at) = m.stock_from_file().unwrap_or(([size[0] + 10.0, size[1] + 10.0, size[2]], [5.0, 5.0, 0.0]));
                 if let Some(s) = &m.setup {
                     self.stock.jaws.clear(); // the file's own vise holds it
-                    self.holder = Some(Holder { name: format!("{} (from the file)", m.name), ..s.holder.clone() });
+                    self.holder = Some(Holder { name: format!("{} (from the file)", m.name), path: path.into(), ..s.holder.clone() });
                 }
                 self.model = Some(m);
+                self.model_path = Some(path.into());
                 (self.sliced, self.error, self.dirty, self.fit) = (None, None, true, true);
             }
             Err(e) => self.error = Some(e),
@@ -1470,7 +1616,9 @@ impl App {
             Ok(p) => p,
             Err(e) => return self.error = Some(e),
         };
-        let (part, setup) = m.job(&self.stock);
+        let (part, mut setup) = m.job(&self.stock);
+        self.progress = cam::Tracker::default();
+        setup.progress = Some(self.progress.clone());
         let avoid = self.avoid();
         let name = m.name.clone();
         let (tabs, two) = (self.tabs.then_some(self.tab_opts), self.two_sided);
@@ -1552,11 +1700,18 @@ impl App {
             // One polyline per run of rapids, or of cuts in one layer.
             let colour = |rapid: bool, layer| if rapid { (Rgb(220, 60, 60), 1.0) } else { (view::layer_color(layer, s.layers), 1.5) };
             let (mut run, mut kind): (Vec<Vec3>, Option<(bool, u32)>) = (Vec::new(), None);
+            let mut run_len = 1; // moves drawn so far
+            if let Some(m) = s.moves.get(self.shown.max(1) - 1).filter(|_| self.shown < s.moves.len()) {
+                // the tool, as a line up from its tip
+                let p = m.p;
+                scene.lines.push(line(vec![view::v(p), view::v([p[0], p[1], p[2] + 15.0])], Rgb(255, 255, 255), 3.0));
+            }
             for w in s.moves.windows(2) {
                 let (a, b) = (w[0], w[1]);
-                if b.layer > self.show_layers {
+                if b.layer > self.show_layers || run_len >= self.shown {
                     break;
                 }
+                run_len += 1;
                 if kind != Some((b.rapid, b.layer)) {
                     if let Some((rapid, layer)) = kind {
                         let (c, wd) = colour(rapid, layer);
@@ -1607,6 +1762,9 @@ fn slice_job(part: &[Tri], avoid: &[Tri], setup: &cam::Setup, passes: Vec<Pass>,
         let holes = if k == 1 { setup.holes.iter().map(|h| h.flipped(setup.stock)).collect() } else { setup.holes.clone() };
         let cones = if k == 1 { Vec::new() } else { setup.cones.clone() };
         let mut setup = cam::Setup { floor: *floor, holes, cones, ..setup.clone() };
+        if let Some(Ok(mut p)) = setup.progress.as_ref().map(|t| t.lock()) {
+            (p.span, p.base) = (1.0 / sides.len() as f32, k as f32 / sides.len() as f32);
+        }
         let label = if two_sided { ["Side A: ", "Side B: "][k] } else { "" };
         let mut avoid = avoid.to_vec();
         if let Some(opts) = tabs
@@ -1690,7 +1848,7 @@ mod tests {
         let mut tris = cam::box_tris([0.0, 0.0, -20.0], [100.0, 50.0, -10.0]); // floor
         tris.extend(cam::box_tris([0.0, 0.0, -10.0], [10.0, 50.0, 20.0])); // left jaw
         tris.extend(cam::box_tris([10.0, 0.0, -10.0], [15.0, 50.0, 0.0])); // its ledge
-        let mut h = Holder { name: "v".into(), tris, seat: [20.0, 10.0, 99.0] };
+        let mut h = Holder { name: "v".into(), path: Default::default(), tris, seat: [20.0, 10.0, 99.0] };
         h.drop([60.0, 30.0, 15.0]);
         assert_eq!(h.seat[2], -10.0);
         let wide = [80.0, 30.0, 15.0];
