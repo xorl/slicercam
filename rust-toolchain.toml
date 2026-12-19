@@ -1,0 +1,5 @@
+# Matches SolidCraft's pinned toolchain; its crates need it.
+[toolchain]
+channel = "1.99.1"
+components = ["rustfmt", "clippy"]
+profile = "minimal"
