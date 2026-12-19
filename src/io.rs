@@ -5,24 +5,35 @@ use crate::cam::{Move, Pass, Tri};
 use std::fmt::Write;
 use std::path::Path;
 
-/// Triangles from any model file SlicerCam opens, in its own units converted to mm.
-pub fn load_mesh(path: &Path) -> Result<Vec<Tri>, String> {
+/// Each body of any model file SlicerCam opens, by name, in mm. An STL is one body.
+pub fn load_bodies(path: &Path) -> Result<Vec<(String, Vec<Tri>)>, String> {
     let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
     if ext == "stl" {
-        return load_stl(&std::fs::read(path).map_err(|e| e.to_string())?);
+        return Ok(vec![("body".into(), load_stl(&std::fs::read(path).map_err(|e| e.to_string())?)?)]);
     }
-    // SolidCraft reads the file and meshes it; its STL comes back through our reader.
+    // SolidCraft reads the file and meshes it, body by body; each STL comes back through our reader.
     let tmp = std::env::temp_dir().join(format!("slicercam-{}.stl", std::process::id()));
     // The engine wants its command families installed before the first command.
     static INSTALL: std::sync::Once = std::sync::Once::new();
     INSTALL.call_once(solidcraft_engine_app::install);
     let mut s = solidcraft_engine::Session::default();
     let p = path.to_string_lossy();
-    s.execute("doc.open", &serde_json::json!({"path": p})).map_err(|e| e.to_string())?;
-    s.execute("file.export", &serde_json::json!({"path": tmp.to_string_lossy(), "chord": 0.01})).map_err(|e| e.to_string())?;
-    let bytes = std::fs::read(&tmp).map_err(|e| e.to_string());
-    let _ = std::fs::remove_file(&tmp);
-    load_stl(&bytes?)
+    let opened = s.execute("doc.open", &serde_json::json!({"path": p})).map_err(|e| e.to_string())?;
+    let names: Vec<String> = opened.pointer("/bodies").and_then(|b| b.as_array()).into_iter().flatten().filter_map(|n| n.as_str().map(String::from)).collect();
+    let mut export = |bodies: Option<&str>| {
+        let mut args = serde_json::json!({"path": tmp.to_string_lossy(), "chord": 0.01});
+        if let Some(b) = bodies {
+            args["bodies"] = serde_json::json!([b]);
+        }
+        let done = s.execute("file.export", &args).map_err(|e| e.to_string());
+        let bytes = done.and_then(|_| std::fs::read(&tmp).map_err(|e| e.to_string()));
+        let _ = std::fs::remove_file(&tmp);
+        load_stl(&bytes?)
+    };
+    if names.len() < 2 {
+        return Ok(vec![("body".into(), export(None)?)]);
+    }
+    names.into_iter().map(|n| export(Some(&n)).map(|t| (n, t))).collect()
 }
 
 /// Binary or ASCII STL.

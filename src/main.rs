@@ -50,6 +50,68 @@ pub struct Model {
     pub name: String,
     pub raw: Vec<Tri>,
     pub dxf: Option<Dxf>,
+    /// The stock and fixtures, when the file holds a whole setup.
+    pub setup: Option<FileSetup>,
+}
+
+/// A file modelled as a whole setup: a box of stock with the part inside it, and around it what
+/// holds it (vise, jaws, blocks).
+pub struct FileSetup {
+    /// Stock corners, in the file's frame.
+    pub stock: ([f64; 3], [f64; 3]),
+    /// Everything else, in the work frame (stock front-left corner, top at Z0).
+    pub fixtures: Vec<Tri>,
+    /// Which body went where, for the user to check.
+    pub roles: String,
+}
+
+fn bbox(tris: &[Tri]) -> ([f64; 3], [f64; 3]) {
+    let (mut lo, mut hi) = ([f64::MAX; 3], [f64::MIN; 3]);
+    for p in tris.iter().flatten() {
+        for k in 0..3 {
+            lo[k] = lo[k].min(p[k]);
+            hi[k] = hi[k].max(p[k]);
+        }
+    }
+    (lo, hi)
+}
+
+/// Enclosed volume of a closed mesh.
+fn volume(tris: &[Tri]) -> f64 {
+    let v: f64 = tris.iter().map(|[a, b, c]| a[0] * (b[1] * c[2] - b[2] * c[1]) - a[1] * (b[0] * c[2] - b[2] * c[0]) + a[2] * (b[0] * c[1] - b[1] * c[0])).sum();
+    (v / 6.0).abs()
+}
+
+/// Sorts a file's bodies: the stock is a box holding another body; the bodies inside it are the
+/// part; the rest hold it. None when no body is such a box: then it is all part.
+/// ponytail: roles by shape only; let the user reassign them if files fool it.
+fn classify(bodies: Vec<(String, Vec<Tri>)>) -> Option<(Vec<Tri>, FileSetup)> {
+    let boxes: Vec<_> = bodies.iter().map(|(_, t)| bbox(t)).collect();
+    let within = |a: &([f64; 3], [f64; 3]), b: &([f64; 3], [f64; 3])| (0..3).all(|k| a.0[k] >= b.0[k] - 0.05 && a.1[k] <= b.1[k] + 0.05);
+    let is_box = |t: &[Tri], b: &([f64; 3], [f64; 3])| {
+        let full = (0..3).map(|k| b.1[k] - b.0[k]).product::<f64>();
+        full > 0.0 && (volume(t) / full - 1.0).abs() < 0.01
+    };
+    let s = (0..bodies.len())
+        .filter(|&i| is_box(&bodies[i].1, &boxes[i]) && (0..bodies.len()).any(|j| j != i && within(&boxes[j], &boxes[i])))
+        .max_by(|&a, &b| volume(&bodies[a].1).total_cmp(&volume(&bodies[b].1)))?;
+    let stock = boxes[s];
+    let to_work = |p: [f64; 3]| [p[0] - stock.0[0], p[1] - stock.0[1], p[2] - stock.1[2]];
+    let (mut part, mut fixtures, mut parts, mut held) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    for (i, (name, t)) in bodies.into_iter().enumerate() {
+        if i == s {
+            continue;
+        }
+        if within(&boxes[i], &stock) {
+            part.extend(t);
+            parts.push(name);
+        } else {
+            fixtures.extend(t.into_iter().map(|t| t.map(to_work)));
+            held.push(name);
+        }
+    }
+    let roles = format!("stock: body {}; part: {}; holding: {}", s + 1, parts.join(", "), if held.is_empty() { "none".into() } else { held.join(", ") });
+    Some((part, FileSetup { stock, fixtures, roles }))
 }
 
 pub struct Dxf {
@@ -67,21 +129,26 @@ impl Model {
             let text = std::fs::read(path).map_err(|e| fail(e.to_string()))?;
             let (loops, units_stated) = io::load_dxf(&String::from_utf8_lossy(&text)).map_err(fail)?;
             let dxf = Dxf { loops, depth: 3.0, pockets: false, units_stated };
-            return Ok(Model { name, raw: io::extrude(&dxf.loops, dxf.depth, dxf.pockets, 0.1), dxf: Some(dxf) });
+            return Ok(Model { name, raw: io::extrude(&dxf.loops, dxf.depth, dxf.pockets, 0.1), dxf: Some(dxf), setup: None });
         }
-        Ok(Model { name, raw: io::load_mesh(path).map_err(fail)?, dxf: None })
+        let bodies = io::load_bodies(path).map_err(fail)?;
+        let all = || bodies.iter().flat_map(|(_, t)| t.iter().copied()).collect();
+        match classify(bodies.clone()) {
+            Some((raw, setup)) => Ok(Model { name, raw, dxf: None, setup: Some(setup) }),
+            None => Ok(Model { name, raw: all(), dxf: None, setup: None }),
+        }
     }
 
     /// Lowest and highest corners.
     pub fn bounds(&self) -> ([f64; 3], [f64; 3]) {
-        let (mut lo, mut hi) = ([f64::MAX; 3], [f64::MIN; 3]);
-        for p in self.raw.iter().flatten() {
-            for k in 0..3 {
-                lo[k] = lo[k].min(p[k]);
-                hi[k] = hi[k].max(p[k]);
-            }
-        }
-        (lo, hi)
+        bbox(&self.raw)
+    }
+
+    /// Stock size, and where the part sits in it, as the file models them.
+    pub fn stock_from_file(&self) -> Option<([f64; 3], [f64; 3])> {
+        let (slo, shi) = self.setup.as_ref()?.stock;
+        let (lo, hi) = self.bounds();
+        Some(([shi[0] - slo[0], shi[1] - slo[1], shi[2] - slo[2]], [lo[0] - slo[0], lo[1] - slo[1], shi[2] - hi[2]]))
     }
 
     pub fn size(&self) -> [f64; 3] {
@@ -451,6 +518,9 @@ impl App {
         };
         let mut changed = false;
         ui.label(format!("{}: {} triangles", m.name, m.raw.len()));
+        if let Some(s) = &m.setup {
+            ui.small(format!("Setup from the file: {}. Stock and part position come from it; what holds the stock is avoided.", s.roles));
+        }
         if let Some(d) = &mut m.dxf {
             if !d.units_stated {
                 ui.colored_label(egui::Color32::YELLOW, "The DXF states no units: read as mm.");
@@ -994,8 +1064,10 @@ impl App {
         match Model::open(path) {
             Ok(m) => {
                 let size = m.size();
-                self.stock.size = [size[0] + 10.0, size[1] + 10.0, size[2]];
-                self.stock.part_at = [5.0, 5.0, 0.0];
+                (self.stock.size, self.stock.part_at) = m.stock_from_file().unwrap_or(([size[0] + 10.0, size[1] + 10.0, size[2]], [5.0, 5.0, 0.0]));
+                if m.setup.is_some() {
+                    self.stock.jaws.clear(); // the file's own vise holds it
+                }
                 self.model = Some(m);
                 (self.sliced, self.error, self.dirty, self.fit) = (None, None, true, true);
             }
@@ -1008,6 +1080,9 @@ impl App {
         let mut avoid = self.stock.jaw_tris();
         if let Some(f) = &self.fixture {
             avoid.extend(f.tris());
+        }
+        if let Some(s) = self.model.as_ref().and_then(|m| m.setup.as_ref()) {
+            avoid.extend_from_slice(&s.fixtures);
         }
         avoid
     }
@@ -1073,6 +1148,9 @@ impl App {
         }
         if let Some(f) = &self.fixture {
             scene.meshes.push(SceneMesh::solid(mesh(&f.tris()), Rgb(120, 140, 110)));
+        }
+        if let Some(s) = &m.setup {
+            scene.meshes.push(SceneMesh::solid(mesh(&s.fixtures), Rgb(120, 140, 110)));
         }
         if let (true, Some(s)) = (previewing, &self.sliced)
             && !s.tabs.is_empty()
@@ -1187,3 +1265,25 @@ fn optional_cell(ui: &mut egui::Ui, v: &mut Option<f64>, max: f64) {
         }
     });
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A stock box with a part inside and a jaw beside it: each body gets its role, and the
+    /// jaw lands in the work frame.
+    #[test]
+    fn sorts_a_setup_file() {
+        let stock = cam::box_tris([10.0, 10.0, 20.0], [60.0, 40.0, 30.0]);
+        let part = cam::box_tris([15.0, 15.0, 20.0], [55.0, 35.0, 28.0]);
+        let jaw = cam::box_tris([0.0, 10.0, 15.0], [11.0, 40.0, 23.0]);
+        let (p, s) = classify(vec![("jaw".into(), jaw), ("stock".into(), stock), ("part".into(), part.clone())]).unwrap();
+        assert_eq!(p, part);
+        assert_eq!(s.stock, ([10.0, 10.0, 20.0], [60.0, 40.0, 30.0]));
+        assert_eq!(bbox(&s.fixtures), ([-10.0, 0.0, -15.0], [1.0, 30.0, -7.0]));
+        let m = Model { name: "t".into(), raw: p, dxf: None, setup: Some(s) };
+        assert_eq!(m.stock_from_file(), Some(([50.0, 30.0, 10.0], [5.0, 5.0, 2.0])));
+        assert!(classify(vec![("part".into(), part)]).is_none());
+    }
+}
+

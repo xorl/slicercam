@@ -94,8 +94,8 @@ fn catalog() -> Value {
                 "step_down": {"type": "number"}, "stepover": {"type": "number"}, "feed": {"type": "number"}, "plunge": {"type": "number"}, "rpm": {"type": "number"},
                 "leave": {"type": "number", "description": "Roughing: mm left for a finish."},
             }}},
-            "stock": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3, "description": "Stock X, Y, Z mm. Default: the part plus 5 mm each side in X/Y, its height in Z."},
-            "part_at": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3, "description": "Part's lowest X/Y corner from the stock's front-left, and its top below the stock top. Default: centred, flush with the top."},
+            "stock": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3, "description": "Stock X, Y, Z mm. Default: the stock body when the file models a whole setup (a box with the part inside), else the part plus 5 mm each side in X/Y, its height in Z."},
+            "part_at": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3, "description": "Part's lowest X/Y corner from the stock's front-left, and its top below the stock top. Default: as the file places it in its stock body, else centred, flush with the top."},
             "jaws": {"type": "array", "items": {"type": "string", "enum": ["front", "back", "left", "right"]}, "description": "Vise jaws on these stock sides: the tool stays out of them."},
             "grip": {"type": "number", "description": "How far the jaws grip up from the stock bottom, mm. Required with jaws."},
             "safe_z": {"type": "number", "description": "Rapid clearance, mm. Default 5."},
@@ -205,8 +205,9 @@ fn slice(a: &Value) -> Result<String, String> {
     let m = load(s("machine")?)?;
     let model = crate::Model::open(std::path::Path::new(s("model")?))?;
     let size = model.size();
-    let stock_size = triple("stock")?.unwrap_or([size[0] + 10.0, size[1] + 10.0, size[2]]);
-    let part_at = triple("part_at")?.unwrap_or([(stock_size[0] - size[0]) / 2.0, (stock_size[1] - size[1]) / 2.0, 0.0]);
+    let from_file = model.stock_from_file();
+    let stock_size = triple("stock")?.or(from_file.map(|f| f.0)).unwrap_or([size[0] + 10.0, size[1] + 10.0, size[2]]);
+    let part_at = triple("part_at")?.or(from_file.map(|f| f.1)).unwrap_or([(stock_size[0] - size[0]) / 2.0, (stock_size[1] - size[1]) / 2.0, 0.0]);
     let jaws: Vec<crate::Side> = a
         .get("jaws")
         .and_then(Value::as_array)
@@ -229,7 +230,10 @@ fn slice(a: &Value) -> Result<String, String> {
     let stock = crate::Stock { size: stock_size, part_at, jaws, grip, jaw_thickness: 15.0, jaw_overhang: 20.0, safe_z: f("safe_z", 5.0), res: f("res", 0.2) };
     let part = model.placed(part_at);
     let setup = cam::Setup { stock: stock_size, floor: crate::floor_of(&part, stock_size[2]), safe_z: stock.safe_z, res: stock.res };
-    let avoid = stock.jaw_tris();
+    let mut avoid = stock.jaw_tris();
+    if let Some(s) = &model.setup {
+        avoid.extend_from_slice(&s.fixtures);
+    }
     let material = s("material")?;
     let (ops, notes): (Vec<Op>, Vec<String>) = match a.get("ops") {
         Some(o) => (parse(o.clone(), "ops")?, Vec::new()),
@@ -254,8 +258,9 @@ fn slice(a: &Value) -> Result<String, String> {
     };
     let (cut, _, min) = cam::stats(&sliced.moves, &sliced.passes, m.rapid_rate);
     let order: Vec<String> = sliced.passes.iter().map(|p| format!("T{} {} {:?} ({:.0} mm/min, {:.0} rpm)", p.tool_no, p.tool_name, p.op, p.feed, p.rpm)).collect();
+    let roles = model.setup.as_ref().map_or(String::new(), |f| format!("\nfrom the file: {}", f.roles));
     Ok(format!(
-        "wrote {written}\nstock {:.1} x {:.1} x {:.1} mm; cutting {:.1} m, about {:.0} min\norder: {}",
+        "wrote {written}{roles}\nstock {:.1} x {:.1} x {:.1} mm; cutting {:.1} m, about {:.0} min\norder: {}",
         stock_size[0],
         stock_size[1],
         stock_size[2],

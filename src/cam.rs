@@ -157,6 +157,25 @@ impl Heightmap {
         hm
     }
 
+    /// The higher of the two at each cell (same grid).
+    fn with(mut self, o: &Heightmap) -> Heightmap {
+        self.h.iter_mut().zip(&o.h).for_each(|(a, b)| *a = a.max(*b));
+        self
+    }
+
+    /// Each cell raised to its highest neighbour: an edge between samples is not missed. For
+    /// what must never be touched.
+    fn grown(&self) -> Heightmap {
+        let mut g = Heightmap { h: self.h.clone(), ..*self };
+        for j in 0..self.ny as i64 {
+            for i in 0..self.nx as i64 {
+                let m = (-1..=1).flat_map(|dj| (-1..=1).map(move |di| (di, dj))).map(|(di, dj)| self.at(i + di, j + dj)).fold(f64::NEG_INFINITY, f64::max);
+                g.h[j as usize * self.nx + i as usize] = m;
+            }
+        }
+        g
+    }
+
     /// Stock standing to its top (Z0) over `size`, nothing outside.
     fn stock(lo: [f64; 2], hi: [f64; 2], res: f64, size: [f64; 3]) -> Heightmap {
         let mut s = Heightmap::filled(lo, hi, res, f64::NEG_INFINITY, f64::NEG_INFINITY);
@@ -195,12 +214,16 @@ pub struct Cutter {
 impl Cutter {
     pub fn new(kind: ToolKind, d: f64, res: f64) -> Cutter {
         let r = d / 2.0;
-        let n = (r / res).ceil() as i64;
+        // A point is looked up at its nearest cell, up to half a diagonal off: the footprint
+        // reaches that much further so the snap never lets the tool into something.
+        let reach = r + res * std::f64::consts::FRAC_1_SQRT_2;
+        let n = (reach / res).ceil() as i64;
         let mut kernel = Vec::new();
         for dj in -n..=n {
             for di in -n..=n {
                 let dist = ((di * di + dj * dj) as f64).sqrt() * res;
-                if dist <= r {
+                if dist <= reach {
+                    let dist = dist.min(r);
                     let drop = match kind {
                         ToolKind::Flat => 0.0,
                         ToolKind::Ball => r - (r * r - dist * dist).sqrt(),
@@ -425,9 +448,7 @@ pub fn plan(part: &[Tri], avoid: &[Tri], setup: &Setup, passes: &[Pass]) -> Resu
         }
     }
     let (lo, hi) = grid(setup.stock, passes.iter().map(|p| p.d).fold(0.0, f64::max), res);
-    let mut solid: Vec<Tri> = part.to_vec();
-    solid.extend_from_slice(avoid);
-    let obstacles = Heightmap::of(&solid, lo, hi, res, setup.floor);
+    let obstacles = Heightmap::of(part, lo, hi, res, setup.floor).with(&Heightmap::of(avoid, lo, hi, res, setup.floor).grown());
     let safe = setup.safe_z + top(avoid).unwrap_or(0.0).max(0.0);
     let mut stock = Heightmap::stock(lo, hi, res, setup.stock);
     let xs: Vec<f64> = (0..=(sx / res).ceil() as usize).map(|i| (i as f64 * res).min(sx)).collect();
@@ -507,7 +528,7 @@ pub fn plan(part: &[Tri], avoid: &[Tri], setup: &Setup, passes: &[Pass]) -> Resu
                     let mut z = top_of_part;
                     while z > setup.floor + 1e-9 {
                         z = (z - p.step_down).max(setup.floor);
-                        for lp in contours(&cl, &xs, &ys, z) {
+                        for lp in contours(&cl, &xs, &ys, z, &|x, y| cutter.z(&obstacles, x, y)) {
                             let route: Vec<[f64; 3]> = lp.iter().map(|q| [q[0], q[1], z]).collect();
                             if !route.iter().any(|q| cutter.z(&stock, q[0], q[1]) > z + 0.01) {
                                 continue; // nothing left on this wall at this level
@@ -592,8 +613,10 @@ pub fn plan(part: &[Tri], avoid: &[Tri], setup: &Setup, passes: &[Pass]) -> Resu
 }
 
 /// Closed outlines where `cl` (rows at `ys`, columns at `xs`) crosses `z`: marching squares,
-/// chained into polylines, each closed loop ending on its start.
-fn contours(cl: &[Vec<f64>], xs: &[f64], ys: &[f64], z: f64) -> Vec<Vec<[f64; 2]>> {
+/// chained into polylines, each closed loop ending on its start. Each crossing is found on `f`
+/// itself by bisection, ending on the side at or under `z`: a wall that rises within a cell is
+/// not cut into, as straight interpolation would.
+fn contours(cl: &[Vec<f64>], xs: &[f64], ys: &[f64], z: f64, f: &dyn Fn(f64, f64) -> f64) -> Vec<Vec<[f64; 2]>> {
     use std::collections::HashMap;
     let key = |p: [f64; 2]| ((p[0] * 1e4).round() as i64, (p[1] * 1e4).round() as i64);
     let mut segs: Vec<([f64; 2], [f64; 2])> = Vec::new();
@@ -604,9 +627,13 @@ fn contours(cl: &[Vec<f64>], xs: &[f64], ys: &[f64], z: f64) -> Vec<Vec<[f64; 2]
             let v: Vec<f64> = c.iter().map(|&(a, b)| cl[b][a] - z).collect();
             let pt = |k: usize| [xs[c[k].0], ys[c[k].1]];
             let cross = |a: usize, b: usize| {
-                let t = v[a] / (v[a] - v[b]);
-                let (pa, pb) = (pt(a), pt(b));
-                [pa[0] + (pb[0] - pa[0]) * t, pa[1] + (pb[1] - pa[1]) * t]
+                // free: at or under z; blocked: above
+                let (mut free, mut blocked) = if v[a] > 0.0 { (pt(b), pt(a)) } else { (pt(a), pt(b)) };
+                for _ in 0..8 {
+                    let m = [(free[0] + blocked[0]) / 2.0, (free[1] + blocked[1]) / 2.0];
+                    if f(m[0], m[1]) > z { blocked = m } else { free = m }
+                }
+                free
             };
             let edges: Vec<[f64; 2]> = (0..4).filter(|&k| (v[k] > 0.0) != (v[(k + 1) % 4] > 0.0)).map(|k| cross(k, (k + 1) % 4)).collect();
             match edges.len() {
