@@ -846,12 +846,19 @@ impl App {
             if ui.button("Fit to part + 5 mm").clicked() {
                 (s.size, s.part_at, changed) = ([size[0] + 10.0, size[1] + 10.0, size[2]], [5.0, 5.0, 0.0], true);
             }
-            if ui.button("Center part").clicked() {
-                s.part_at[0] = (s.size[0] - size[0]) / 2.0;
-                s.part_at[1] = (s.size[1] - size[1]) / 2.0;
-                changed = true;
-            }
         });
+        // Align the part in the stock: per axis, to the low side, the middle or the high side.
+        for (k, label, names) in [(0, "Align X", ["Left", "Centre", "Right"]), (1, "Align Y", ["Front", "Centre", "Back"]), (2, "Align Z", ["Top", "Middle", "Bottom"])] {
+            ui.horizontal(|ui| {
+                ui.label(label);
+                for (i, n) in names.iter().enumerate() {
+                    if ui.button(*n).clicked() {
+                        s.part_at[k] = (s.size[k] - size[k]) * i as f64 / 2.0;
+                        changed = true;
+                    }
+                }
+            });
+        }
         changed |= num(ui, "Part X from stock left", &mut s.part_at[0], -1000.0..=1000.0, " mm");
         changed |= num(ui, "Part Y from stock front", &mut s.part_at[1], -1000.0..=1000.0, " mm");
         changed |= num(ui, "Part top below stock top", &mut s.part_at[2], 0.0..=1000.0, " mm");
