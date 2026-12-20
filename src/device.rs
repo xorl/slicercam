@@ -934,19 +934,8 @@ impl App {
             });
             self.dev.busy = Some(rx);
         }
-        theme::section(ui, "ffmpeg");
-        ui.horizontal(|ui| {
-            ui.label("Path");
-            if ui.add(egui::TextEdit::singleline(&mut self.settings.ffmpeg).hint_text("the ffmpeg installed with SlicerCam, else from the PATH").desired_width(360.0)).lost_focus() {
-                self.save_settings();
-            }
-            if ui.button("Browse…").clicked()
-                && let Some(p) = rfd::FileDialog::new().pick_file()
-            {
-                self.settings.ffmpeg = p.display().to_string();
-                self.save_settings();
-            }
-        });
+        ui.add_space(8.0);
+        ui.small("The ffmpeg that decodes the camera is set in Settings.");
     }
 
     fn diagnostics(&mut self, ui: &mut egui::Ui) {

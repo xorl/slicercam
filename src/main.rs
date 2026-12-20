@@ -13,7 +13,9 @@ mod library;
 mod mcp;
 mod ops_ui;
 mod sender;
+mod settings;
 mod sim;
+mod space_mouse;
 mod theme;
 mod tools;
 mod view;
@@ -756,6 +758,8 @@ pub(crate) enum Tab {
     Home,
     Cam,
     Device,
+    /// The app's own settings: look, saving, the 3D mouse.
+    Settings,
 }
 
 /// The tool rail's tools: each opens its panel beside the rail.
@@ -803,6 +807,9 @@ pub(crate) struct Settings {
     /// Auto-save turned off (it is on unless turned off).
     #[serde(default)]
     pub autosave_off: bool,
+    /// How the 3D mouse moves the view.
+    #[serde(default)]
+    pub space_mouse: space_mouse::Prefs,
 }
 
 fn settings_file() -> std::path::PathBuf {
@@ -857,6 +864,8 @@ pub(crate) struct App {
     playing: bool,
     play_rate: f64,
     view: view::View,
+    /// The 3D mouse, started with the first frame (it needs the window's context).
+    space_mouse: Option<space_mouse::SpaceMouse>,
     dirty: bool,
     fit: bool,
     /// When the scene was last rebuilt, to keep playback from rebuilding it every frame.
@@ -963,6 +972,7 @@ impl Default for App {
             playing: false,
             play_rate: 100.0,
             view,
+            space_mouse: None,
             dirty: true,
             fit: true,
             built_at: 0.0,
@@ -1043,6 +1053,7 @@ impl eframe::App for App {
             theme::apply(ui.ctx(), &self.settings.theme);
             self.styled = true;
         }
+        self.drive_space_mouse(ui.ctx());
         self.sync_machines();
         if let Some(rx) = &self.slicing {
             match rx.try_recv() {
@@ -1124,6 +1135,7 @@ impl eframe::App for App {
                 CentralPanel::no_frame().show(ui, |ui| self.viewport(ui));
             }
             Tab::Device => self.device_page(ui),
+            Tab::Settings => self.settings_page(ui),
         }
         self.track_undo(&ctx);
         self.autosave(&ctx);

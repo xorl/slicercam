@@ -22,11 +22,14 @@ pub struct View {
     key: u64,
     slot: SceneSlot,
     bounds: Bounds,
+    /// Ignore the scroll wheel: the 3D mouse is moving the view, and a driver may be turning the
+    /// same push into wheel turns.
+    pub wheel_off: bool,
 }
 
 impl Default for View {
     fn default() -> Self {
-        View { cam: Camera::default(), rect: egui::Rect::NOTHING, key: 0, slot: Arc::default(), bounds: Bounds { min: Vec3::ZERO, max: Vec3::new(100.0, 100.0, 10.0) } }
+        View { cam: Camera::default(), rect: egui::Rect::NOTHING, key: 0, slot: Arc::default(), bounds: Bounds { min: Vec3::ZERO, max: Vec3::new(100.0, 100.0, 10.0) }, wheel_off: false }
     }
 }
 
@@ -82,7 +85,7 @@ impl View {
         if r.double_clicked() {
             self.cam.fit(&self.bounds);
         }
-        if r.hovered() {
+        if r.hovered() && !self.wheel_off {
             let scroll = ui.input(|i| i.smooth_scroll_delta.y);
             if scroll != 0.0 {
                 self.cam.zoom_at((-f64::from(scroll) * 0.003).exp(), None);

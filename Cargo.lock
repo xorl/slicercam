@@ -2961,6 +2961,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
 
 [[package]]
+name = "hidapi"
+version = "2.6.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "818c0e1d27887aaf76fe737042e27a66b796a7b099e6d2e1a72d106c2dff3fa6"
+dependencies = [
+ "cc",
+ "cfg-if",
+ "libc",
+ "pkg-config",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "hkdf"
 version = "0.12.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6045,6 +6058,7 @@ dependencies = [
  "eframe",
  "egui",
  "egui-wgpu",
+ "hidapi",
  "rfd",
  "serde",
  "serde_json",
@@ -6052,10 +6066,12 @@ dependencies = [
  "sha1 0.10.7",
  "solidcraft-engine",
  "solidcraft-engine-app",
+ "solidcraft-space-mouse",
  "solidcraft-viewport",
  "solidcraft-viewport-egui",
  "solidcraft-viewport-gpu",
  "wgpu",
+ "windows-sys 0.61.2",
  "winresource",
 ]
 
@@ -7069,6 +7085,11 @@ dependencies = [
  "solidcraft-kernel-services",
  "solidcraft-profile",
 ]
+
+[[package]]
+name = "solidcraft-space-mouse"
+version = "0.68.0"
+source = "git+https://github.com/tangency-labs/solidcraft?rev=2e34587e1c246dbce92b509ae07a7022344798c8#2e34587e1c246dbce92b509ae07a7022344798c8"
 
 [[package]]
 name = "solidcraft-ui-text"

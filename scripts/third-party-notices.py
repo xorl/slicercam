@@ -141,6 +141,12 @@ def choose(expr):
     return [min(options, key=lambda o: PREFER.index(o) if o in PREFER else len(PREFER))]
 
 
+# Crates that compile C code of their own into the app, whose license their crate license doesn't cover:
+# crate name -> that code's license files, inside the crate. hidapi builds the C HIDAPI library on macOS
+# (BSD-style, one of the three licenses it offers).
+BUNDLED_C = {"hidapi": ["etc/hidapi/LICENSE-bsd.txt"]}
+
+
 def license_files(folder, wanted, declared_file=None):
     """The crate's license files for the chosen license (and NOTICE files, which Apache-2.0 requires kept)."""
     if declared_file:
@@ -175,6 +181,10 @@ def main(check=False, allow_stale=False):
         lic = choose(p.get("license"))
         files = license_files(folder, lic[0] if lic else "", p.get("license_file"))
         texts = [read(f) for f in files]
+        for extra in BUNDLED_C.get(p["name"], []):
+            path = os.path.join(folder, *extra.split("/"))
+            if os.path.isfile(path):
+                texts.append(f"(The C library this crate builds into the app, under its BSD-style license:)\n\n" + read(path))
         if len(lic) == 1 and len(files) == 1:
             fallback.setdefault(lic[0], texts[0])
         components.append([f"{p['name']} {p['version']}", " / ".join(lic) or p.get("license") or "unknown", p.get("repository") or f"https://crates.io/crates/{p['name']}", texts, "Rust crate", p.get("license") or ""])
