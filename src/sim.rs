@@ -62,8 +62,14 @@ impl Sim {
         self.applied = upto.max(self.applied);
     }
 
+    /// Whether the straight line from a to b dips below the stock still standing anywhere along
+    /// it (not just at its ends: a long rapid can cross the part between two clear points).
     fn below(&self, a: [f64; 3], b: [f64; 3]) -> bool {
-        [a, b].iter().any(|p| {
+        let len = ((b[0] - a[0]).powi(2) + (b[1] - a[1]).powi(2)).sqrt();
+        let n = (len / self.res).ceil().max(1.0) as usize;
+        (0..=n).any(|s| {
+            let t = s as f64 / n as f64;
+            let p = [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t];
             let (i, j) = ((p[0] / self.res).round(), (p[1] / self.res).round());
             i >= 0.0 && j >= 0.0 && (i as usize) < self.nx && (j as usize) < self.ny && (p[2] as f32) < self.h[j as usize * self.nx + i as usize] - 0.05
         })
@@ -427,6 +433,25 @@ mod tests {
             plunge: 100.0,
             rpm: 1000.0,
         }
+    }
+
+    /// A rapid between two clear points that dips through standing stock in between is a crash.
+    #[test]
+    fn flags_a_rapid_through_stock_between_its_ends() {
+        let mv = |rapid, p| Move { rapid, p, layer: 0, pass: 0 };
+        // cut two pockets 3 deep, then rapid from one to the other at Z -2, through the wall
+        let moves = [
+            mv(true, [10.0, 25.0, 5.0]),
+            mv(false, [10.0, 25.0, -3.0]),
+            mv(true, [10.0, 25.0, 5.0]),
+            mv(true, [40.0, 25.0, 5.0]),
+            mv(false, [40.0, 25.0, -3.0]),
+            mv(true, [40.0, 25.0, -2.0]),
+            mv(true, [10.0, 25.0, -2.0]),
+        ];
+        let mut s = Sim::new([50.0, 50.0, 10.0]);
+        s.advance(&moves, &[pass(ToolKind::Flat, 6.0)], moves.len());
+        assert_eq!(s.crash, Some(6));
     }
 
     /// A 6 mm flat cutting a slot 2 deep along X leaves a 6 mm wide groove, nothing else; going
