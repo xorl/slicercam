@@ -347,6 +347,19 @@ impl App {
                 num(ui, "Rapid rate", &mut m.rapid_rate, 10.0..=50000.0, " mm/min");
             });
         });
+        // Save works with or without a connection: settings are kept as they change too.
+        let saved = serde_json::to_vec(self.machine()).unwrap_or_default() == self.saved;
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            if ui.button("Save").on_hover_text("Save this machine's settings now. They are also saved as you change them, connected or not.").clicked() {
+                self.save_machine_now();
+            }
+            if saved {
+                ui.small("All changes saved");
+            } else {
+                ui.colored_label(theme::warn(), "Not saved yet");
+            }
+        });
         let conn = self.machine().conn;
         if conn != Conn::GSender {
             ui.add_space(4.0);
