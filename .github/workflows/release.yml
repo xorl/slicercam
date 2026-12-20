@@ -7,7 +7,7 @@ on:
 
 jobs:
   macos:
-    runs-on: macos-14
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
       # rust-toolchain.toml pins the compiler; rustup installs it on first use.
@@ -20,7 +20,8 @@ jobs:
       - name: Bundle SlicerCam.app (universal)
         run: |
           app=SlicerCam.app/Contents
-          mkdir -p $app/MacOS
+          mkdir -p $app/MacOS $app/Resources
+          cp THIRD_PARTY_NOTICES.txt $app/Resources/
           lipo -create -output $app/MacOS/slicercam \
             target/aarch64-apple-darwin/release/slicercam target/x86_64-apple-darwin/release/slicercam
           version=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
@@ -36,7 +37,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --release
       - run: cargo build --release
-      - run: Compress-Archive -Path target/release/slicercam.exe -DestinationPath SlicerCam-windows.zip
+      - run: Compress-Archive -Path target/release/slicercam.exe, THIRD_PARTY_NOTICES.txt -DestinationPath SlicerCam-windows.zip
       - uses: actions/upload-artifact@v4
         with: { name: SlicerCam-windows, path: SlicerCam-windows.zip }
 
