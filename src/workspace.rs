@@ -49,15 +49,9 @@ impl App {
                     self.save_project_now(true);
                     ui.close();
                 }
-                let mut on = !self.settings.autosave_off;
-                let hint = "Saves the job a few seconds after each change: to its file, or to a recovery copy until it has one";
-                if ui.checkbox(&mut on, "Auto-save").on_hover_text(hint).changed() {
-                    self.settings.autosave_off = !on;
-                    self.save_settings();
-                }
-                if let (true, Some(t)) = (on, self.autosaved_at) {
+                if let (false, Some(t)) = (self.settings.autosave_off, self.autosaved_at) {
                     let s = t.elapsed().as_secs();
-                    ui.weak(if s < 60 { format!("saved {s} s ago") } else { format!("saved {} min ago", s / 60) });
+                    ui.weak(if s < 60 { format!("auto-saved {s} s ago") } else { format!("auto-saved {} min ago", s / 60) });
                 }
                 ui.separator();
                 if ui.button("Open model…").clicked() {
@@ -68,28 +62,6 @@ impl App {
                     self.export.open = true;
                     ui.close();
                 }
-                ui.separator();
-                ui.menu_button("Theme", |ui| {
-                    for &(id, name, pal) in theme::THEMES {
-                        let picked = ui
-                            .horizontal(|ui| {
-                                // a swatch of the theme: its panel with the accent on it
-                                let (r, _) = ui.allocate_exact_size(egui::vec2(22.0, 14.0), egui::Sense::hover());
-                                ui.painter().rect_filled(r, 3.0, pal.panel);
-                                ui.painter().rect_stroke(r, 3.0, Stroke::new(1.0, pal.line), egui::StrokeKind::Inside);
-                                ui.painter().rect_filled(egui::Rect::from_min_size(r.min + egui::vec2(12.0, 4.0), egui::vec2(6.0, 6.0)), 1.0, pal.accent);
-                                ui.selectable_label(self.settings.theme == id, name).clicked()
-                            })
-                            .inner;
-                        if picked {
-                            self.settings.theme = id.into();
-                            theme::apply(ui.ctx(), id);
-                            self.dirty = true; // the 3D view's colours
-                            self.save_settings();
-                            ui.close();
-                        }
-                    }
-                });
             });
             ui.add_space(8.0);
             for (tab, name) in [(Tab::Cam, "Plan"), (Tab::Device, "Run")] {
@@ -105,6 +77,9 @@ impl App {
             let title = self.project_path.as_ref().and_then(|p| p.file_stem()).or_else(|| self.model_path.as_ref().and_then(|p| p.file_stem())).map_or("Untitled job".to_string(), |s| s.to_string_lossy().into_owned());
             ui.label(egui::RichText::new(title).color(theme::muted()));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if theme::icon_button(ui, Icon::Gear, "Settings").clicked() {
+                    self.tab = if self.tab == Tab::Settings { Tab::Cam } else { Tab::Settings };
+                }
                 let errors = self.log.iter().filter(|l| l.1 == crate::Level::Error).count();
                 let r = theme::icon_button(ui, Icon::Log, if errors > 0 { "Log (has errors)" } else { "Log" });
                 if errors > 0 {
@@ -1015,5 +990,29 @@ fn tool_name(tool: Rail) -> &'static str {
         Rail::Scale => "Scale",
         Rail::Mirror => "Mirror",
         Rail::Array => "Repeat in a grid",
+    }
+}
+
+impl App {
+    /// The themes, each with a swatch, the one in use marked; picking one switches to it and saves it.
+    pub(crate) fn theme_list(&mut self, ui: &mut egui::Ui) {
+        for &(id, name, pal) in theme::THEMES {
+            let picked = ui
+                .horizontal(|ui| {
+                    // a swatch of the theme: its panel with the accent on it
+                    let (r, _) = ui.allocate_exact_size(egui::vec2(22.0, 14.0), egui::Sense::hover());
+                    ui.painter().rect_filled(r, 3.0, pal.panel);
+                    ui.painter().rect_stroke(r, 3.0, Stroke::new(1.0, pal.line), egui::StrokeKind::Inside);
+                    ui.painter().rect_filled(egui::Rect::from_min_size(r.min + egui::vec2(12.0, 4.0), egui::vec2(6.0, 6.0)), 1.0, pal.accent);
+                    ui.selectable_label(self.settings.theme == id, name).clicked()
+                })
+                .inner;
+            if picked {
+                self.settings.theme = id.into();
+                theme::apply(ui.ctx(), id);
+                self.dirty = true; // the 3D view's colours
+                self.save_settings();
+            }
+        }
     }
 }

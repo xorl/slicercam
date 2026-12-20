@@ -1,5 +1,5 @@
 Colour themes
-  The themes under File > Theme, other than "Default" and "Default dark", use
+  The themes under Settings > Look, other than "Default" and "Default dark", use
   the colour values of these published themes. SlicerCam uses only their colour
   values; no other part of them is included.
 

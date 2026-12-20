@@ -25,6 +25,18 @@ serde_json = "1"
 # ONVIF camera login (WS-UsernameToken digest). Both are already in the lock file.
 sha1 = "0.10"
 base64 = "0.22"
+# 3D mice: reads any HID multi-axis controller's axes and buttons from its own report descriptor.
+solidcraft-space-mouse = { git = "https://github.com/tangency-labs/solidcraft", rev = "2e34587e1c246dbce92b509ae07a7022344798c8" }
+
+# The 3D mouse's device, read directly (src/space_mouse.rs). Windows: found through Plug and Play,
+# which asks no other device anything (src/space_mouse/windows_hid.rs).
+[target.'cfg(windows)'.dependencies]
+hidapi = { version = "2.6.7", default-features = false, features = ["windows-native"] }
+windows-sys = { version = "0.61", features = ["Win32_Devices_DeviceAndDriverInstallation", "Win32_Devices_HumanInterfaceDevice", "Win32_Devices_Properties", "Win32_Foundation"] }
+
+# macOS: opened shared, so a running 3DxWare driver doesn't shut it out.
+[target.'cfg(target_os = "macos")'.dependencies]
+hidapi = { version = "2.6.7", default-features = false, features = ["macos-shared-device"] }
 
 # Puts the icon into slicercam.exe (build.rs).
 [target.'cfg(windows)'.build-dependencies]
