@@ -186,6 +186,11 @@ pub struct Setup {
     pub vise_gap: f64,
     /// Tabs holding the part in the stock: obstacles like the vise, but without the gap.
     pub tabs: Vec<Tri>,
+    /// Where the 2D contour cuts the part free, below the floor: the stock's bottom, when the
+    /// fixture holds the stock off the spoilboard. None: at the floor, like everything else.
+    pub cut_out_at: Option<f64>,
+    /// Cut through the stock and add tabs even with nothing holding it off the spoilboard.
+    pub force_through: bool,
     /// Where planning has got to, for a progress bar.
     pub progress: Option<Tracker>,
 }
@@ -675,9 +680,13 @@ pub fn plan(part: &[Tri], avoid: &[Tri], setup: &Setup, passes: &[Pass]) -> Resu
     let (lo, hi) = grid(setup.stock, passes.iter().map(|p| p.d).fold(0.0, f64::max), res);
     let part_map = Heightmap::of(part, lo, hi, res, setup.floor);
     // The vise and jaws, kept `vise_gap` away from sideways (at least a cell); tabs as they are.
-    let vise = Heightmap::of(avoid, lo, hi, res, setup.floor);
-    let vise = if setup.vise_gap > res { vise.grown_by(setup.vise_gap) } else { vise.grown() };
-    let obstacles = Heightmap::of(part, lo, hi, res, setup.floor).with(&vise).with(&Heightmap::of(&setup.tabs, lo, hi, res, setup.floor));
+    let vise_at = |floor: f64| {
+        let v = Heightmap::of(avoid, lo, hi, res, floor);
+        if setup.vise_gap > res { v.grown_by(setup.vise_gap) } else { v.grown() }
+    };
+    let obstacles_at = |floor: f64, vise: &Heightmap| Heightmap::of(part, lo, hi, res, floor).with(vise).with(&Heightmap::of(&setup.tabs, lo, hi, res, floor));
+    let vise = vise_at(setup.floor);
+    let obstacles = obstacles_at(setup.floor, &vise);
     // With a cutout, the slot round the outline is its work and what lies outside it scrap: the
     // rest only works over the part, as far out as its tool's radius.
     let cutout = passes.iter().any(|p| p.op == OpKind::Contour);
@@ -807,7 +816,13 @@ pub fn plan(part: &[Tri], avoid: &[Tri], setup: &Setup, passes: &[Pass]) -> Resu
                         let h = todo.swap_remove(k);
                         // A through hole: a drill's point goes on past the bottom so it cuts full size.
                         let past = if p.op == OpKind::Drill { 0.3 * p.d } else { 0.0 };
-                        let bottom = if h.bottom <= -setup.stock[2] + 0.01 && through { h.bottom - past } else { h.bottom.max(setup.floor) };
+                        // Through the part, with the part cut free lower down (the stock under it
+                        // comes out with it): on through that too.
+                        let bottom = match setup.cut_out_at {
+                            Some(c) if h.bottom <= setup.floor + 0.01 && c < setup.floor => c - past,
+                            _ if h.bottom <= -setup.stock[2] + 0.01 && through => h.bottom - past,
+                            _ => h.bottom.max(setup.floor),
+                        };
                         let ring = |rho: f64| circle(h.at, rho, 0.0, res);
                         let left = |rho: f64| ring(rho).iter().any(|q| cutter.z(&stock, q[0], q[1]) > bottom + 0.01);
                         let rho_max = h.d / 2.0 - r;
@@ -910,18 +925,34 @@ pub fn plan(part: &[Tri], avoid: &[Tri], setup: &Setup, passes: &[Pass]) -> Resu
                 OpKind::Contour => {
                     // The part's outline where it meets the floor, cut level by level from the
                     // top, riding up over whatever is in the way there: the tabs.
+                    // Down to where it cuts the part free: the stock's bottom when that is allowed.
+                    let bottom = setup.cut_out_at.unwrap_or(setup.floor).min(setup.floor);
+                    let deeper = (bottom < setup.floor - 1e-9).then(|| {
+                        let v = vise_at(bottom);
+                        (Heightmap::of(part, lo, hi, res, bottom), obstacles_at(bottom, &v), v)
+                    });
+                    let (part_map, obstacles, vise) = match &deeper {
+                        Some((p, o, v)) => (p, o, v),
+                        None => (&part_map, &obstacles, &vise),
+                    };
                     let ys: Vec<f64> = (0..=(sy / res).ceil() as usize).map(|j| (j as f64 * res).min(sy)).collect();
-                    let level = setup.floor + 0.01;
-                    let cl: Vec<Vec<f64>> = ys.iter().map(|&y| xs.iter().map(|&x| cutter.z(&part_map, x, y)).collect()).collect();
-                    let loops = contours(&cl, &xs, &ys, level, &|x, y| cutter.z(&part_map, x, y));
+                    let level = bottom + 0.01;
+                    let cl: Vec<Vec<f64>> = ys.iter().map(|&y| xs.iter().map(|&x| cutter.z(part_map, x, y)).collect()).collect();
+                    let loops = contours(&cl, &xs, &ys, level, &|x, y| cutter.z(part_map, x, y));
                     let mut z = 0.0;
-                    while z > setup.floor + 1e-9 {
-                        z = (z - p.step_down).max(setup.floor);
+                    // how much of the way round, at the bottom, the vise keeps it from
+                    let (mut blocked, mut round) = (0usize, 0usize);
+                    while z > bottom + 1e-9 {
+                        z = (z - p.step_down).max(bottom);
                         for (k, lp) in loops.iter().enumerate() {
                             if !outer(&loops, k) {
                                 continue;
                             }
-                            let route: Vec<[f64; 3]> = lp.iter().map(|q| [q[0], q[1], z.max(cutter.z(&obstacles, q[0], q[1]))]).collect();
+                            let route: Vec<[f64; 3]> = lp.iter().map(|q| [q[0], q[1], z.max(cutter.z(obstacles, q[0], q[1]))]).collect();
+                            if z <= bottom + 1e-9 {
+                                round += lp.len();
+                                blocked += lp.iter().filter(|q| cutter.z(vise, q[0], q[1]) > z + 0.01).count();
+                            }
                             if !route.iter().any(|q| cutter.z(&stock, q[0], q[1]) > q[2] + 0.01) {
                                 continue;
                             }
@@ -932,6 +963,15 @@ pub fn plan(part: &[Tri], avoid: &[Tri], setup: &Setup, passes: &[Pass]) -> Resu
                             route[1..].iter().for_each(|&q| path.push(false, q, layer, n));
                         }
                         layer += 1;
+                    }
+                    if blocked > 0 {
+                        warnings.push(format!(
+                            "{}: the cut round the part stays above the vise for {:.0}% of the way round, so it doesn't go through there: the part is too close to the jaws for a {:.2} mm tool and the {:.1} mm gap. Use wider stock, a smaller tool or a smaller gap",
+                            p.tool_name,
+                            100.0 * blocked as f64 / round.max(1) as f64,
+                            p.d,
+                            setup.vise_gap
+                        ));
                     }
                 }
                 OpKind::Finish => {
@@ -1256,10 +1296,10 @@ pub fn stats(moves: &[Move], passes: &[Pass], rapid_rate: f64) -> (f64, f64, f64
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    fn pass(op: OpKind, d: f64, stepover: f64, leave: f64) -> Pass {
+    pub(crate) fn pass(op: OpKind, d: f64, stepover: f64, leave: f64) -> Pass {
         Pass {
             op,
             tool_name: format!("{d}"),
@@ -1513,6 +1553,20 @@ mod tests {
         let ring: Vec<_> = moves.iter().filter(|m| m.pass == 1 && !m.rapid && m.p[2] < -5.9).collect();
         assert!(!ring.is_empty(), "the contour did not reach the floor");
         assert!(ring.iter().all(|m| (out(m) - contour.d / 2.0).abs() < 0.5), "the contour is off the outline");
+    }
+
+    /// A hole through a part that is cut free below its bottom (the stock under it comes out
+    /// with it) goes on through that stock too; without the cutout it stops at the part's bottom.
+    #[test]
+    fn holes_go_through_with_the_cutout() {
+        let mut setup = Setup { stock: [40.0, 40.0, 8.0], floor: -4.0, safe_z: 5.0, res: 0.2, ..Default::default() };
+        setup.holes = vec![Hole { at: [20.0, 20.0], d: 8.0, top: 0.0, bottom: -4.0 }];
+        let block = box_tris([10.0, 10.0, -4.0], [30.0, 30.0, 0.0]);
+        let bore = [pass(OpKind::Bore, 3.0, 1.0, 0.0)];
+        let deepest = |s: &Setup| plan(&block, &[], s, &bore).unwrap().moves.iter().filter(|m| !m.rapid).map(|m| m.p[2]).fold(f64::MAX, f64::min);
+        assert!((deepest(&setup) + 4.0).abs() < 1e-6);
+        setup.cut_out_at = Some(-8.0);
+        assert!((deepest(&setup) + 8.0).abs() < 1e-6, "bored to {}", deepest(&setup));
     }
 
     /// A part cut free keeps its tabs (one a side here) bridging it to the stock, at the floor.

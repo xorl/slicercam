@@ -103,6 +103,7 @@ fn catalog() -> Value {
             "safe_z": {"type": "number", "description": "Rapid clearance, mm. Default 5."},
             "res": {"type": "number", "description": "Heightmap cell, mm. Default 0.2."},
             "tabs": {"description": "Hold the part where the cut sets it free. true: tabs sized to the part. Or {style: tabs|skin, per_side, width, height}: skin leaves a thin layer (height, default 0.3 mm) over the stock bottom instead.", "oneOf": [{"type": "boolean"}, {"type": "object", "properties": {"style": {"type": "string", "enum": ["tabs", "skin"]}, "per_side": {"type": "integer", "minimum": 1}, "width": {"type": "number"}, "height": {"type": "number"}}}]},
+            "force_through": {"type": "boolean", "description": "Cut through the stock (and add tabs) even when no jaws or vise hold it up off the spoilboard; otherwise 0.3 mm is left over the stock bottom and a 2D contour stops at the part's bottom."},
             "two_sided": {"type": "boolean", "description": "Cut to the part's middle, turn it over front to back (M0 pause, or a separate set of files), cut the rest."},
         }}},
     ])
@@ -234,7 +235,7 @@ fn slice(a: &Value) -> Result<String, String> {
         (false, None) => return Err("give grip (mm the jaws hold up from the stock bottom) with jaws".into()),
     };
     let f = |k: &str, d: f64| a.get(k).and_then(Value::as_f64).unwrap_or(d);
-    let stock = crate::Stock { size: stock_size, part_at, jaws, grip, jaw_thickness: 15.0, jaw_overhang: 20.0, safe_z: f("safe_z", 5.0), res: f("res", 0.2), centred: false, keep_outside: false, vise_gap: 3.0 };
+    let stock = crate::Stock { size: stock_size, part_at, jaws, grip, jaw_thickness: 15.0, jaw_overhang: 20.0, safe_z: f("safe_z", 5.0), res: f("res", 0.2), centred: false, keep_outside: false, vise_gap: 3.0, force_through: a.get("force_through").and_then(Value::as_bool).unwrap_or(false) };
     let (part, setup) = model.job(&stock);
     let mut avoid = stock.jaw_tris();
     if let Some(s) = &model.setup {

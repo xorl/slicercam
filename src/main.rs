@@ -339,6 +339,8 @@ impl Model {
             keep_outside: stock.keep_outside,
             vise_gap: stock.vise_gap,
             tabs: Vec::new(),
+            cut_out_at: None,
+            force_through: stock.force_through,
             progress: None,
         };
         (part, setup)
@@ -403,13 +405,21 @@ pub struct Stock {
     #[serde(default)]
     pub centred: bool,
     /// Leave the material outside the part standing: cut only a slot round the part, a tool
-    /// wide, instead of clearing the whole stock down to the part's floor. Off in older jobs.
-    #[serde(default)]
+    /// wide, instead of clearing the whole stock down to the part's floor. On in older jobs too.
+    #[serde(default = "yes")]
     pub keep_outside: bool,
     /// How far the tool's edge keeps from the vise and jaws sideways: nothing is cut below
     /// their top closer than this. 3 mm in jobs saved before it existed too.
     #[serde(default = "vise_gap")]
     pub vise_gap: f64,
+    /// Cut through the stock and hold the part with tabs even when the stock sits on the
+    /// spoilboard (nothing holds it up off it): otherwise a cutout stops short of the bottom.
+    #[serde(default)]
+    pub force_through: bool,
+}
+
+fn yes() -> bool {
+    true
 }
 
 fn vise_gap() -> f64 {
@@ -935,7 +945,7 @@ impl Default for App {
             saved: Vec::new(),
             material: String::new(),
             ops: Vec::new(),
-            stock: Stock { size: [100.0, 100.0, 20.0], part_at: [5.0, 5.0, 0.0], jaws: Vec::new(), grip: 5.0, jaw_thickness: 15.0, jaw_overhang: 20.0, safe_z: 5.0, res: 0.2, centred: true, keep_outside: true, vise_gap: 3.0 },
+            stock: Stock { size: [100.0, 100.0, 20.0], part_at: [5.0, 5.0, 0.0], jaws: Vec::new(), grip: 5.0, jaw_thickness: 15.0, jaw_overhang: 20.0, safe_z: 5.0, res: 0.2, centred: true, keep_outside: true, vise_gap: 3.0, force_through: false },
             model: None,
             holder: None,
             model_path: None,
@@ -1551,6 +1561,11 @@ impl App {
                     self.log.push((self.started.elapsed().as_secs_f64(), Level::Info, format!("auto: {n}")));
                 }
                 (self.ops, self.auto_notes, self.error, self.editing) = (ops, notes, None, None);
+                // the contour cuts through the stock: something has to hold the part
+                if self.ops.iter().any(|o| o.kind == OpKind::Contour) && !self.tabs {
+                    (self.tabs, self.tab_opts.style) = (true, cam::TabStyle::Tabs);
+                    self.auto_notes.push("tabs switched on: they hold the part once the contour cuts through".into());
+                }
             }
             Err(e) => self.error = Some(e),
         }
@@ -1719,6 +1734,15 @@ fn op_label(k: OpKind) -> &'static str {
     }
 }
 
+/// Whether the fixture holds the stock up off the spoilboard: some of it reaches below the
+/// stock's bottom (a vise, jaws), so a cut through the stock meets air, not the spoilboard.
+pub fn off_spoilboard(avoid: &[Tri], sz: f64) -> bool {
+    avoid.iter().flatten().any(|p| p[2] < -sz - 0.5)
+}
+
+/// What is left over the stock's bottom where nothing may cut through it, and a skin's default.
+const SKIN: f64 = 0.3;
+
 /// Plan and post a job, on one side or two, with holding tabs or not: the app's Slice and the MCP
 /// server's `slice` both run this. Two-sided: the first side is cut down to the part's middle,
 /// then the part is turned over front to back and the second side cut down to the same middle.
@@ -1729,13 +1753,30 @@ fn slice_job(part: &[Tri], avoid: &[Tri], setup: &cam::Setup, passes: Vec<Pass>,
     let low = part.iter().flatten().map(|p| p[2]).fold(0.0, f64::min).max(-sz);
     let mid = (low + cam::top(part).unwrap_or(0.0)) / 2.0;
     // Each side's part and floor, in its own work frame.
-    let sides = if two_sided { vec![(part.to_vec(), mid), (cam::flip(part, setup.stock), -sz - mid)] } else { vec![(part.to_vec(), setup.floor)] };
     let mut s = Sliced { moves: Vec::new(), passes: Vec::new(), layers: 0, split: Vec::new(), m6: String::new(), warnings: Vec::new(), flip_at: None, tabs: Vec::new() };
+    // Cutting through the stock is only safe when the fixture holds it up off the spoilboard
+    // (some of it reaches below the stock), unless forced: then a 2D contour cuts the part free
+    // at the stock's bottom, where the tabs hold it. Otherwise nothing goes all the way through.
+    let raised = off_spoilboard(avoid, sz);
+    let may_go_through = raised || setup.force_through;
+    let contour = passes.iter().any(|p| p.op == OpKind::Contour);
+    let mut floor = setup.floor;
+    if !two_sided && !may_go_through && floor < -sz + SKIN {
+        floor = -sz + SKIN;
+        s.warnings.push(format!("the stock sits on the spoilboard: {SKIN} mm is left over its bottom, no tabs. Untick it or tick Cut through anyway under Stock to cut through"));
+    } else if !two_sided && contour && !may_go_through {
+        s.warnings.push("the stock sits on the spoilboard: the 2D contour stops at the part's bottom, so the part stays joined to the stock below it. Hold the stock up off the spoilboard, or tick Cut through anyway under Stock".into());
+    }
+    let cut_out_at = (contour && may_go_through && !two_sided).then_some(-sz);
+    if !two_sided && !contour && floor > -sz + 0.01 {
+        s.warnings.push("no 2D contour: nothing cuts the part out of the stock. Tick Leave the stock round the part and press Auto plan, or add a 2D contour, to cut it out with tabs".into());
+    }
+    let sides = if two_sided { vec![(part.to_vec(), mid), (cam::flip(part, setup.stock), -sz - mid)] } else { vec![(part.to_vec(), floor)] };
     for (k, (part, floor)) in sides.iter().enumerate() {
         // The second side's holes turned over with the part; its countersinks open downward then.
         let holes = if k == 1 { setup.holes.iter().map(|h| h.flipped(setup.stock)).collect() } else { setup.holes.clone() };
         let cones = if k == 1 { Vec::new() } else { setup.cones.clone() };
-        let mut setup = cam::Setup { floor: *floor, holes, cones, ..setup.clone() };
+        let mut setup = cam::Setup { floor: *floor, holes, cones, cut_out_at, ..setup.clone() };
         if let Some(Ok(mut p)) = setup.progress.as_ref().map(|t| t.lock()) {
             (p.span, p.base) = (1.0 / sides.len() as f32, k as f32 / sides.len() as f32);
         }
@@ -1745,20 +1786,25 @@ fn slice_job(part: &[Tri], avoid: &[Tri], setup: &cam::Setup, passes: Vec<Pass>,
             && k + 1 == sides.len()
         {
             // Holding only where the last cut sets the part free.
-            if two_sided || *floor <= -sz + 0.01 {
+            // where the last cut frees the part
+            let free_at = setup.cut_out_at.unwrap_or(*floor);
+            if two_sided || free_at <= -sz + 0.01 {
                 match opts.style {
                     cam::TabStyle::Tabs => {
-                        let t = cam::tabs(part, &setup, d_max, &opts);
+                        let t = cam::tabs(part, &cam::Setup { floor: free_at, progress: None, ..setup.clone() }, d_max, &opts);
                         s.tabs = if k == 1 { cam::flip(&t, setup.stock) } else { t.clone() };
                         setup.tabs = t;
                     }
                     cam::TabStyle::Skin => {
-                        let skin = opts.height.unwrap_or(0.3);
-                        setup.floor += skin;
+                        let skin = opts.height.unwrap_or(SKIN);
+                        match &mut setup.cut_out_at {
+                            Some(z) => *z += skin,
+                            None => setup.floor += skin,
+                        }
                         s.warnings.push(format!("a {skin:.2} mm skin is left over the stock bottom: cut or sand it off to free the part"));
                     }
                 }
-            } else {
+            } else if may_go_through {
                 s.warnings.push("no tabs: the part does not go through the stock, so the stock below holds it".into());
             }
         }
@@ -1800,7 +1846,7 @@ mod tests {
     /// The part's place in the middle of the stock, and whether it is there.
     #[test]
     fn centres_the_part_in_the_stock() {
-        let mut s = Stock { size: [100.0, 60.0, 12.0], part_at: [0.0; 3], jaws: Vec::new(), grip: 5.0, jaw_thickness: 15.0, jaw_overhang: 20.0, safe_z: 5.0, res: 0.2, centred: true, keep_outside: false, vise_gap: 3.0 };
+        let mut s = Stock { size: [100.0, 60.0, 12.0], part_at: [0.0; 3], jaws: Vec::new(), grip: 5.0, jaw_thickness: 15.0, jaw_overhang: 20.0, safe_z: 5.0, res: 0.2, centred: true, keep_outside: false, vise_gap: 3.0, force_through: false };
         let part = [80.0, 50.0, 10.0];
         assert_eq!(s.centre_of(part), [10.0, 5.0]);
         assert!(!s.is_centred(part));
@@ -1815,7 +1861,7 @@ mod tests {
     fn old_jobs_keep_their_placement() {
         let old = r#"{"size":[98.0,121.0,12.0],"part_at":[3.0,7.0,0.0],"jaws":[],"grip":5.0,"jaw_thickness":15.0,"jaw_overhang":20.0,"safe_z":5.0,"res":0.2}"#;
         let s: Stock = serde_json::from_str(old).unwrap();
-        assert!(!s.centred && !s.keep_outside);
+        assert!(!s.centred && s.keep_outside, "old jobs leave the stock round the part, as new ones do");
         assert_eq!(s.vise_gap, 3.0, "old jobs keep clear of the vise too");
     }
 
@@ -1829,6 +1875,37 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), b"two");
         assert!(!path.with_extension("scjob.part").exists());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A cutout goes through the stock, held by tabs, only where the fixture holds the stock up
+    /// off the spoilboard, or when forced; sitting on the spoilboard, nothing cuts through it.
+    #[test]
+    fn cuts_through_only_off_the_spoilboard() {
+        use cam::tests::pass;
+        // a 20 mm block 4 mm thick in 8 mm stock, top flush, the rest of the stock under it
+        let block = cam::box_tris([10.0, 10.0, -4.0], [30.0, 30.0, 0.0]);
+        let setup = cam::Setup { stock: [40.0, 40.0, 8.0], floor: -4.0, safe_z: 5.0, res: 0.2, keep_outside: true, ..Default::default() };
+        let passes = || vec![pass(OpKind::Rough, 6.0, 2.0, 0.0), pass(OpKind::Contour, 3.0, 1.0, 0.0)];
+        let deepest = |s: &Sliced, op: OpKind| s.moves.iter().filter(|m| !m.rapid && s.passes[m.pass].op == op).map(|m| m.p[2]).fold(f64::MAX, f64::min);
+        let tabs = Some(cam::TabOpts::default());
+        // on the spoilboard: the contour stops at the part's bottom, no tabs, and a warning
+        let s = slice_job(&block, &[], &setup, passes(), "t", tabs, false).unwrap();
+        assert!((deepest(&s, OpKind::Contour) + 4.0).abs() < 1e-6, "cut {}", deepest(&s, OpKind::Contour));
+        assert!(s.tabs.is_empty() && s.warnings.iter().any(|w| w.contains("spoilboard")));
+        // a part as thick as the stock still leaves a skin over the spoilboard
+        let thick = cam::box_tris([10.0, 10.0, -8.0], [30.0, 30.0, 0.0]);
+        let s = slice_job(&thick, &[], &cam::Setup { floor: -8.0, ..setup.clone() }, passes(), "t", tabs, false).unwrap();
+        assert!(s.moves.iter().all(|m| m.p[2] >= -8.0 + SKIN - 1e-6) && s.tabs.is_empty());
+        // held up by jaws reaching below the stock: through to its bottom, with tabs; roughing
+        // stays at the part's bottom
+        let jaws = cam::box_tris([-15.0, -20.0, -18.0], [0.0, 60.0, -3.0]);
+        let s = slice_job(&block, &jaws, &setup, passes(), "t", tabs, false).unwrap();
+        assert!((deepest(&s, OpKind::Contour) + 8.0).abs() < 1e-6, "cut {}", deepest(&s, OpKind::Contour));
+        assert!(deepest(&s, OpKind::Rough) >= -4.0 - 1e-6);
+        assert!(!s.tabs.is_empty() && cam::top(&s.tabs).unwrap() < -4.0);
+        // forced, on the spoilboard: through as well
+        let s = slice_job(&block, &[], &cam::Setup { force_through: true, ..setup.clone() }, passes(), "t", tabs, false).unwrap();
+        assert!((deepest(&s, OpKind::Contour) + 8.0).abs() < 1e-6 && !s.tabs.is_empty());
     }
 
     /// A stock box with a part inside and a jaw beside it: each body gets its role, and the
@@ -1891,7 +1968,7 @@ mod tests {
     /// on a ledge seats it there, a click on a jaw face butts it up to it.
     #[test]
     fn rays_enter_the_stock() {
-        let s = Stock { size: [50.0, 20.0, 10.0], part_at: [0.0; 3], jaws: Vec::new(), grip: 5.0, jaw_thickness: 15.0, jaw_overhang: 20.0, safe_z: 5.0, res: 0.2, centred: false, keep_outside: false, vise_gap: 3.0 };
+        let s = Stock { size: [50.0, 20.0, 10.0], part_at: [0.0; 3], jaws: Vec::new(), grip: 5.0, jaw_thickness: 15.0, jaw_overhang: 20.0, safe_z: 5.0, res: 0.2, centred: false, keep_outside: false, vise_gap: 3.0, force_through: false };
         let down = Vec3::new(0.0, 0.0, -1.0);
         assert_eq!(s.entry((Vec3::new(10.0, 10.0, 30.0), down)), Some(30.0));
         assert_eq!(s.entry((Vec3::new(60.0, 10.0, 30.0), down)), None);

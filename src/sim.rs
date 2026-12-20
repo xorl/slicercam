@@ -105,8 +105,15 @@ impl Sim {
                 m.normals.push(Vec3::new(n.x / len, n.y / len, n.z / len));
             }
         }
+        // A cell cut right through to the stock's bottom is a hole: no surface there, and no
+        // bottom under it.
+        let bottom = -self.stock[2];
+        let through = |i: usize, j: usize| [(i, j), (i + 1, j), (i, j + 1), (i + 1, j + 1)].iter().all(|&(a, b)| h(a, b) <= bottom + 1e-3);
         for j in 0..ny - 1 {
             for i in 0..nx - 1 {
+                if through(i, j) {
+                    continue;
+                }
                 let a = (j * nx + i) as u32;
                 let (b, c, d) = (a + 1, a + nx as u32 + 1, a + nx as u32);
                 m.triangles.push([a, b, c]);
@@ -114,7 +121,6 @@ impl Sim {
             }
         }
         // walls: a strip down each edge to the stock bottom, then the bottom
-        let bottom = -self.stock[2];
         let quad = |m: &mut cad_mesh::Mesh, p: [Vec3; 4], n: Vec3| {
             let s = m.positions.len() as u32;
             m.positions.extend(p);
@@ -125,6 +131,9 @@ impl Sim {
         for i in 0..nx - 1 {
             for (j, sign) in [(0, -1.0), (ny - 1, 1.0)] {
                 let (a, b) = (Vec3::new(x(i), y(j), h(i, j)), Vec3::new(x(i + 1), y(j), h(i + 1, j)));
+                if a.z.max(b.z) <= bottom + 1e-3 {
+                    continue;
+                }
                 let (a0, b0) = (Vec3::new(a.x, a.y, bottom), Vec3::new(b.x, b.y, bottom));
                 let p = if sign < 0.0 { [a0, b0, b, a] } else { [b0, a0, a, b] };
                 quad(&mut m, p, Vec3::new(0.0, sign, 0.0));
@@ -133,13 +142,31 @@ impl Sim {
         for j in 0..ny - 1 {
             for (i, sign) in [(0, -1.0), (nx - 1, 1.0)] {
                 let (a, b) = (Vec3::new(x(i), y(j), h(i, j)), Vec3::new(x(i), y(j + 1), h(i, j + 1)));
+                if a.z.max(b.z) <= bottom + 1e-3 {
+                    continue;
+                }
                 let (a0, b0) = (Vec3::new(a.x, a.y, bottom), Vec3::new(b.x, b.y, bottom));
                 let p = if sign > 0.0 { [a0, b0, b, a] } else { [b0, a0, a, b] };
                 quad(&mut m, p, Vec3::new(sign, 0.0, 0.0));
             }
         }
-        let (sx, sy) = (self.stock[0], self.stock[1]);
-        quad(&mut m, [Vec3::new(0.0, 0.0, bottom), Vec3::new(0.0, sy, bottom), Vec3::new(sx, sy, bottom), Vec3::new(sx, 0.0, bottom)], Vec3::new(0.0, 0.0, -1.0));
+        // the bottom, row by row, in runs of cells still there
+        let down = Vec3::new(0.0, 0.0, -1.0);
+        for j in 0..ny - 1 {
+            let mut i = 0;
+            while i < nx - 1 {
+                if through(i, j) {
+                    i += 1;
+                    continue;
+                }
+                let start = i;
+                while i < nx - 1 && !through(i, j) {
+                    i += 1;
+                }
+                let (x0, x1, y0, y1) = (x(start), x(i), y(j), y(j + 1));
+                quad(&mut m, [Vec3::new(x0, y0, bottom), Vec3::new(x0, y1, bottom), Vec3::new(x1, y1, bottom), Vec3::new(x1, y0, bottom)], down);
+            }
+        }
         m.tri_face = vec![0; m.triangles.len()];
         m
     }
@@ -436,6 +463,28 @@ mod tests {
     }
 
     /// A rapid between two clear points that dips through standing stock in between is a crash.
+    /// A slot cut right through shows as a hole: no surface or bottom over its cells.
+    #[test]
+    fn a_cut_through_is_a_hole() {
+        let mut sim = Sim::new([10.0, 10.0, 2.0]);
+        let full = sim.mesh().triangles.len();
+        let (nx, ny) = (sim.nx, sim.ny);
+        for j in 0..ny {
+            for i in nx / 2 - 3..nx / 2 + 3 {
+                sim.h[j * nx + i] = -2.0;
+            }
+        }
+        let m = sim.mesh();
+        assert!(m.triangles.len() < full);
+        let mid = 5.0;
+        let over = m.triangles.iter().any(|t| {
+            let p = t.map(|k| m.positions[k as usize]);
+            let (lo, hi) = (p.iter().map(|v| v.x).fold(f64::MAX, f64::min), p.iter().map(|v| v.x).fold(f64::MIN, f64::max));
+            p.iter().all(|v| v.z <= -2.0 + 1e-3) && lo <= mid && hi >= mid
+        });
+        assert!(!over, "something still closes the slot");
+    }
+
     #[test]
     fn flags_a_rapid_through_stock_between_its_ends() {
         let mv = |rapid, p| Move { rapid, p, layer: 0, pass: 0 };
