@@ -1,55 +1,192 @@
-name: build
+# Builds macOS (.dmg, Apple Silicon only, no Intel) and Windows (setup .exe + .msi) installers with
+# cargo-packager and attaches them to a DRAFT GitHub release. Publish the draft by hand once you've tried it.
+#
+# Runs only from a manual click (never on every push). Public repos: standard runners are free; private repos
+# count macOS minutes 10x and Windows 2x against the plan.
+#
+# Caching (free: 10 GB per repo): Rust target dir + cargo registry and git deps (rust-cache), cargo-packager's
+# NSIS/WiX tools (Windows), and the ffmpeg builds. GitHub deletes caches unused for 7 days, and a run can only
+# restore caches from its own branch/tag or the default branch. That's why this runs from "Run workflow" on main
+# and not on tag push: a brand-new tag would never see the previous release's cache.
+#
+# Release: bump "version" in Cargo.toml, commit and push to main, then Actions → release → Run workflow.
+# The draft release gets the tag vX.Y.Z, created when you publish it.
+#
+# ffmpeg (RTSP/ONVIF cameras) is built from the pinned, checksum-verified source in scripts/ffmpeg.env and bundled
+# next to the app: Windows' cross-compiled on Linux (cheap minutes), the Mac's natively. Each is built only when its
+# cache key misses, i.e. when scripts/ffmpeg.env or the build script changed, and saved to the cache straight away,
+# so a later failure in the same run doesn't throw it away. The Windows job restores the Linux-built binary from
+# that cache directly (enableCrossOsArchive), so no artifact is uploaded.
+name: release
 
 on:
-  push:
-    tags: ["v*"]
   workflow_dispatch:
 
+permissions:
+  contents: write # create the draft release and upload installers
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
-  macos:
-    runs-on: macos-15
-    steps:
-      - uses: actions/checkout@v4
-      # rust-toolchain.toml pins the compiler; rustup installs it on first use.
-      - run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo test --release
-      - run: |
-          cargo build --release --target aarch64-apple-darwin
-          cargo build --release --target x86_64-apple-darwin
-      - name: Bundle SlicerCam.app (universal)
-        run: |
-          app=SlicerCam.app/Contents
-          mkdir -p $app/MacOS $app/Resources
-          cp THIRD_PARTY_NOTICES.txt $app/Resources/
-          lipo -create -output $app/MacOS/slicercam \
-            target/aarch64-apple-darwin/release/slicercam target/x86_64-apple-darwin/release/slicercam
-          version=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
-          sed "s/@VERSION@/$version/" packaging/Info.plist > $app/Info.plist
-          ditto -c -k --keepParent SlicerCam.app SlicerCam-macos.zip
-      - uses: actions/upload-artifact@v4
-        with: { name: SlicerCam-macos, path: SlicerCam-macos.zip }
-
-  windows:
-    runs-on: windows-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo test --release
-      - run: cargo build --release
-      - run: Compress-Archive -Path target/release/slicercam.exe, THIRD_PARTY_NOTICES.txt -DestinationPath SlicerCam-windows.zip
-      - uses: actions/upload-artifact@v4
-        with: { name: SlicerCam-windows, path: SlicerCam-windows.zip }
-
-  release:
-    if: startsWith(github.ref, 'refs/tags/')
-    needs: [macos, windows]
+  draft:
     runs-on: ubuntu-latest
-    permissions: { contents: write }
+    timeout-minutes: 5
+    outputs:
+      tag: ${{ steps.draft.outputs.tag }}
     steps:
-      - uses: actions/download-artifact@v4
-      - uses: softprops/action-gh-release@v2
+      - uses: actions/checkout@v7
+      - id: draft
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          tag="v$version"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          state=$(gh release view "$tag" --json isDraft -q .isDraft 2>/dev/null || echo none)
+          if [ "$state" = false ]; then
+            echo "::error::$tag is already published: bump the version in Cargo.toml first"; exit 1
+          elif [ "$state" = none ]; then
+            gh release create "$tag" --draft --target "$GITHUB_SHA" --title "SlicerCam $tag" --notes-file - <<'NOTES'
+          **macOS:** download the .dmg and drag SlicerCam to Applications. The app isn't notarized, so the first launch is blocked: open System Settings → Privacy & Security and click **Open Anyway**.
+          **Windows:** run the `-setup.exe` (or the .msi). SmartScreen may warn about an unknown publisher: click **More info → Run anyway**.
+          Includes [FFmpeg](https://ffmpeg.org) (LGPL-2.1) for RTSP/ONVIF cameras: see THIRD_PARTY_NOTICES.txt for its source and build, and every other bundled component's license.
+
+          **Before you cut:** check every toolpath in the preview and run new programs in the air first. SlicerCam's output is your responsibility.
+          NOTES
+          else
+            echo "reusing the existing draft $tag"
+          fi
+
+  ffmpeg-windows:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      # Already cached for this ffmpeg version and build script? Then there's nothing to do (no download either).
+      - id: cache
+        uses: actions/cache/restore@v6
         with:
-          files: |
-            SlicerCam-macos/SlicerCam-macos.zip
-            SlicerCam-windows/SlicerCam-windows.zip
+          path: binaries
+          key: ffmpeg-x86_64-pc-windows-msvc-${{ hashFiles('scripts/ffmpeg.env', 'scripts/build-ffmpeg.sh') }}
+          enableCrossOsArchive: true
+          lookup-only: true
+      - if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get update && sudo apt-get install -y mingw-w64 nasm
+          bash scripts/build-ffmpeg.sh x86_64-pc-windows-msvc
+      - if: steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: binaries
+          key: ${{ steps.cache.outputs.cache-primary-key }}
+          enableCrossOsArchive: true
+
+  build:
+    needs: [draft, ffmpeg-windows]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            formats: dmg
+          - os: windows-latest
+            formats: nsis,wix
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45 # cap on billed minutes if something hangs
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      # Whole target/ dir + ~/.cargo registry and git deps (SolidCraft). Falls back to the newest cache for this OS
+      # when Cargo.lock changed, so only the changed crates rebuild. Saved even if the build fails.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release
+          cache-all-crates: true
+          cache-on-failure: true
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-packager@0.11.8
+
+      # cargo-packager downloads NSIS (setup .exe) and WiX (.msi) on every cold Windows build.
+      - if: runner.os == 'Windows'
+        uses: actions/cache@v6
+        with:
+          path: ~\AppData\Local\.cargo-packager
+          key: cargo-packager-tools-${{ runner.os }}-v1
+
+      # Bundled ffmpeg for RTSP/ONVIF cameras (see scripts/build-ffmpeg.sh).
+      - if: runner.os == 'Windows'
+        uses: actions/cache/restore@v6
+        with:
+          path: binaries
+          key: ffmpeg-x86_64-pc-windows-msvc-${{ hashFiles('scripts/ffmpeg.env', 'scripts/build-ffmpeg.sh') }}
+          enableCrossOsArchive: true
+          fail-on-cache-miss: true
+      - if: runner.os == 'macOS'
+        id: ffmpeg-mac
+        uses: actions/cache/restore@v6
+        with:
+          path: binaries
+          key: ffmpeg-aarch64-apple-darwin-${{ hashFiles('scripts/ffmpeg.env', 'scripts/build-ffmpeg.sh') }}
+      # Runs even on a cache hit, where it sees the matching binary and exits at once.
+      - if: runner.os == 'macOS'
+        run: bash scripts/build-ffmpeg.sh aarch64-apple-darwin
+      - if: runner.os == 'macOS' && steps.ffmpeg-mac.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: binaries
+          key: ${{ steps.ffmpeg-mac.outputs.cache-primary-key }}
+      - name: Check the bundled ffmpeg is there
+        shell: bash
+        run: |
+          ls -la binaries || true
+          f=binaries/ffmpeg-$(rustc -vV | sed -n 's/^host: //p')
+          [[ $RUNNER_OS == Windows ]] && f=binaries/ffmpeg-x86_64-pc-windows-msvc.exe
+          [[ -f $f ]] || { echo "::error::missing $f"; exit 1; }
+
+      # Optional: sign the macOS app with your own (self-signed) certificate so it keeps one identity across releases:
+      # the Local Network permission then survives updates. It does NOT skip Gatekeeper's "Open Anyway" (that needs a
+      # paid Apple Developer ID + notarization). Without the secrets: ad-hoc signing (signing-identity "-").
+      # Secrets: APPLE_CERTIFICATE (base64 .p12), APPLE_CERTIFICATE_PASSWORD, optional APPLE_SIGNING_IDENTITY.
+      - name: Signing certificate
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          CERT: ${{ secrets.APPLE_CERTIFICATE }}
+          CERT_PW: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+        run: |
+          [ -n "$CERT" ] || { echo "no APPLE_CERTIFICATE secret: ad-hoc signing"; exit 0; }
+          kc="$RUNNER_TEMP/sign.keychain-db"; kp=$(openssl rand -hex 16); p12="$RUNNER_TEMP/cert.p12"
+          echo "$CERT" | base64 --decode > "$p12"
+          security create-keychain -p "$kp" "$kc"
+          security set-keychain-settings -lut 21600 "$kc"
+          security unlock-keychain -p "$kp" "$kc"
+          security import "$p12" -k "$kc" -P "$CERT_PW" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$kp" "$kc" >/dev/null
+          security list-keychains -d user -s "$kc" $(security list-keychains -d user | tr -d '"')
+          rm "$p12"
+          id="${IDENTITY:-segv.net Maker Builder}"
+          # cargo-packager signs with the identity named in Cargo.toml (the certificate is already in the keychain)
+          sed -i '' "s|^signing-identity = .*|signing-identity = \"$id\"|" Cargo.toml
+          grep -n '^signing-identity' Cargo.toml
+
+      - name: Package
+        shell: bash
+        run: cargo packager --release --formats ${{ matrix.formats }}
+
+      - name: Upload to the draft release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          shopt -s nullglob
+          files=(target/packages/*.dmg target/packages/*-setup.exe target/packages/*.msi)
+          (( ${#files[@]} )) || { echo "::error::no installers in target/packages"; ls -la target/packages; exit 1; }
+          if [[ $RUNNER_OS == Windows ]]; then files+=(THIRD_PARTY_NOTICES.txt); fi
+          gh release upload "${{ needs.draft.outputs.tag }}" "${files[@]}" --clobber

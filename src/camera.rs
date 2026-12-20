@@ -29,11 +29,29 @@ pub struct Stream {
     pub url: String,
 }
 
+/// The ffmpeg to run: the configured path, else the one the installer puts next to SlicerCam
+/// (in the .app's MacOS folder, or the install folder on Windows), else "ffmpeg" from the PATH.
+pub fn ffmpeg_path(configured: &str) -> std::path::PathBuf {
+    if !configured.trim().is_empty() {
+        return configured.trim().into();
+    }
+    let name = if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" };
+    if let Some(dir) = std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.to_path_buf())) {
+        let bundled = dir.join(name);
+        if bundled.is_file() {
+            return bundled;
+        }
+    }
+    "ffmpeg".into()
+}
+
 impl Stream {
-    /// Starts ffmpeg on `url`. `ffmpeg` is its path, or just "ffmpeg" to find it on the PATH.
+    /// Starts ffmpeg on `url`. `ffmpeg` is its path; empty means the copy installed with SlicerCam,
+    /// or else the one on the PATH.
     pub fn open(ffmpeg: &str, url: &str) -> Result<Stream, String> {
         let vf = format!("scale={W}:{H}:force_original_aspect_ratio=decrease,pad={W}:{H}:(ow-iw)/2:(oh-ih)/2,fps=12");
-        let mut cmd = Command::new(if ffmpeg.trim().is_empty() { "ffmpeg" } else { ffmpeg.trim() });
+        let exe = ffmpeg_path(ffmpeg);
+        let mut cmd = Command::new(&exe);
         cmd.args(["-loglevel", "error", "-fflags", "nobuffer", "-flags", "low_delay"]);
         if url.starts_with("rtsp") {
             cmd.args(["-rtsp_transport", "tcp"]);
@@ -44,7 +62,7 @@ impl Stream {
             use std::os::windows::process::CommandExt;
             cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW: no console flashing up
         }
-        let mut child = cmd.spawn().map_err(|e| format!("Could not start ffmpeg ({}): {e}. Set its path in the camera settings.", if ffmpeg.trim().is_empty() { "ffmpeg" } else { ffmpeg.trim() }))?;
+        let mut child = cmd.spawn().map_err(|e| format!("Could not start ffmpeg ({}): {e}. Set its path in the camera settings.", exe.display()))?;
         let shared = Arc::new(Mutex::new(Shared::default()));
         let mut out = child.stdout.take().ok_or("ffmpeg gave no output")?;
         let s = shared.clone();

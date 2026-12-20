@@ -36,7 +36,14 @@ fn main() -> eframe::Result {
         return Ok(());
     }
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_inner_size([1500.0, 950.0]).with_title("SlicerCam"),
+        viewport: {
+            let v = egui::ViewportBuilder::default().with_inner_size([1500.0, 950.0]).with_title("SlicerCam");
+            // the window and taskbar icon (packaging/icons comes from branding/slicercam-icon.svg)
+            match eframe::icon_data::from_png_bytes(include_bytes!("../packaging/icons/128x128@2x.png")) {
+                Ok(icon) => v.with_icon(icon),
+                Err(_) => v,
+            }
+        },
         ..Default::default()
     };
     eframe::run_native(
