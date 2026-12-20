@@ -276,6 +276,9 @@ def main(check=False, allow_stale=False):
     current = read(OUT) if os.path.exists(OUT) else ""
     if current.rstrip("\n") != text.rstrip("\n"):
         stale = "THIRD_PARTY_NOTICES.txt is out of date: run python scripts/third-party-notices.py and commit it"
+        import difflib
+        diff = list(difflib.unified_diff(current.splitlines(), text.splitlines(), "THIRD_PARTY_NOTICES.txt", "generated", n=1, lineterm=""))
+        print("\n".join(diff[:60]), file=sys.stderr)
         if allow_stale:  # Dependabot can't regenerate it; the weekly deps workflow will
             print(f"::warning::{stale}" if os.environ.get("GITHUB_ACTIONS") else f"warning: {stale}", file=sys.stderr)
         else:
