@@ -1093,6 +1093,13 @@ impl eframe::App for App {
                         ui.heading("Calculating toolpaths");
                         ui.add(egui::ProgressBar::new(done).show_percentage());
                         ui.label(what);
+                        if ui.button("Stop").clicked() {
+                            if let Ok(mut p) = self.progress.lock() {
+                                p.stop = true; // the calculating thread ends at its next step
+                            }
+                            self.slicing = None;
+                            self.note = Some("calculating stopped".into());
+                        }
                     });
                     ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
                 }

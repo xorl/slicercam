@@ -411,6 +411,22 @@ impl App {
                 } else if let Some(port) = &g.port {
                     ui.label(format!("gSender has the machine on {port}"));
                     ui.label(format!("Job: {}   Machine: {}", g.workflow, if g.active.is_empty() { "?" } else { &g.active }));
+                    if g.workflow != "idle"
+                        && let Some(w) = &self.gwatch
+                    {
+                        ui.horizontal(|ui| {
+                            if g.workflow == "paused" {
+                                if ui.button("Resume").clicked() {
+                                    w.job("gcode:resume");
+                                }
+                            } else if ui.button("Pause").clicked() {
+                                w.job("gcode:pause");
+                            }
+                            if ui.button("Stop job").on_hover_text("Ends the job in gSender, as its own Stop button does").clicked() {
+                                w.job("gcode:stop");
+                            }
+                        });
+                    }
                 } else {
                     ui.colored_label(theme::warn(), "gSender is up but has no machine connected: connect it in gSender");
                 }
