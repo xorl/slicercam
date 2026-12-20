@@ -76,7 +76,7 @@ impl App {
         ui.horizontal(|ui| {
             theme::draw(ui.painter(), Rect::from_min_size(ui.cursor().min + vec2(0.0, 2.0), vec2(18.0, 18.0)), Icon::Pocket, theme::accent());
             ui.add_space(24.0);
-            ui.heading("Operations");
+            ui.heading("Cutting steps");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if theme::icon_button(ui, Icon::Plus, "Add an operation").clicked() {
                     self.picker = true;
@@ -106,7 +106,7 @@ impl App {
         }
         if self.ops.is_empty() {
             ui.add_space(6.0);
-            ui.weak("No operations yet. Add one with +, or let Suggest operations choose them from the part and your tools.");
+            ui.weak("No cutting steps yet. Add one with +, or let Suggest steps choose them from the part and your tools.");
             for n in &self.auto_notes {
                 ui.small(format!("• {n}"));
             }
@@ -243,7 +243,7 @@ impl App {
         let mut close = false;
         let mut pick = false;
         ui.horizontal(|ui| {
-            if theme::icon_button(ui, Icon::Up, "Back to the operations").clicked() {
+            if theme::icon_button(ui, Icon::Up, "Back to the cutting steps").clicked() {
                 close = true;
             }
             let op = &self.ops[i];

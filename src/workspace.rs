@@ -33,7 +33,7 @@ impl App {
                 self.tab = Tab::Home;
             }
             ui.menu_button("File", |ui| {
-                if ui.button("New job…").clicked() {
+                if ui.button("Start a job…").clicked() {
                     self.new_project = true;
                     ui.close();
                 }
@@ -58,13 +58,13 @@ impl App {
                     self.open_model_dialog();
                     ui.close();
                 }
-                if ui.add_enabled(self.sliced.is_some(), egui::Button::new("Export G-code…")).clicked() {
+                if ui.add_enabled(self.sliced.is_some(), egui::Button::new("Save G-code…")).clicked() {
                     self.export.open = true;
                     ui.close();
                 }
             });
             ui.add_space(8.0);
-            for (tab, name) in [(Tab::Cam, "Plan"), (Tab::Device, "Run")] {
+            for (tab, name) in [(Tab::Cam, "Prepare"), (Tab::Device, "Machine")] {
                 let on = self.tab == tab;
                 let text = egui::RichText::new(name).strong().color(if on { theme::on_accent() } else { theme::ink() });
                 let b = egui::Button::new(text).fill(if on { theme::accent() } else { Color32::TRANSPARENT }).min_size(vec2(90.0, 26.0));
@@ -133,7 +133,7 @@ impl App {
                 let (_, _, min) = crate::cam::stats(&s.moves, &s.passes, self.machine().rapid_rate);
                 ui.small(format!("Estimated {}h {:02}m", (min / 60.0) as u32, (min % 60.0).ceil() as u32));
                 if self.stale {
-                    ui.colored_label(theme::warn(), egui::RichText::new("changed since calculated").small());
+                    ui.colored_label(theme::warn(), egui::RichText::new("changed since the toolpaths were generated").small());
                 }
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -402,7 +402,7 @@ impl App {
             if let Some(sim) = &mut self.sim
                 && sim.applied != target
             {
-                sim.advance(&s.moves, &s.passes, target);
+                sim.advance(&s.moves, &s.passes, s.side_b, target);
                 self.dirty = true;
             }
         }
@@ -621,11 +621,11 @@ impl App {
         let can = self.model.is_some() && self.slicing.is_none() && self.ops.iter().any(|o| o.enabled);
         let half = (ui.available_width() - 8.0) / 2.0;
         ui.horizontal(|ui| {
-            let auto = ui.add_enabled(self.model.is_some() && !self.previewing, egui::Button::new("Suggest operations").min_size(vec2(half, 30.0)));
-            if auto.on_hover_text("Plan the operations from the part and this machine's tools").clicked() {
+            let auto = ui.add_enabled(self.model.is_some() && !self.previewing, egui::Button::new("Suggest steps").min_size(vec2(half, 30.0)));
+            if auto.on_hover_text("Choose the cutting steps from the part and this machine's tools").clicked() {
                 self.auto();
             }
-            let label = if self.sliced.is_none() { "Calculate" } else { "Recalculate" };
+            let label = if self.sliced.is_none() { "Generate toolpaths" } else { "Update toolpaths" };
             let b = if self.stale || self.sliced.is_none() {
                 egui::Button::new(egui::RichText::new(label).color(theme::on_accent()).strong()).fill(if can { theme::accent() } else { theme::muted() })
             } else {
@@ -637,7 +637,7 @@ impl App {
         });
         ui.horizontal(|ui| {
             let have = self.sliced.is_some();
-            let label = if self.previewing { "Back to editing" } else { "Simulate" };
+            let label = if self.previewing { "Edit job" } else { "Simulate" };
             if ui.add_enabled(have, egui::Button::new(label).min_size(vec2(half, 30.0))).clicked() {
                 if self.previewing {
                     self.exit_preview();
@@ -645,7 +645,7 @@ impl App {
                     (self.previewing, self.dirty, self.editing) = (true, true, None);
                 }
             }
-            let ex = egui::Button::new(egui::RichText::new("Export").color(theme::or_light(Color32::WHITE, |p| p.panel)).strong()).fill(if have { theme::ink() } else { theme::muted() });
+            let ex = egui::Button::new(egui::RichText::new("Save G-code").color(theme::or_light(Color32::WHITE, |p| p.panel)).strong()).fill(if have { theme::ink() } else { theme::muted() });
             if ui.add_enabled(have, ex.min_size(vec2(half, 30.0))).clicked() {
                 self.export.open = true;
             }
@@ -657,7 +657,7 @@ impl App {
         ui.horizontal(|ui| {
             theme::draw(ui.painter(), Rect::from_min_size(ui.cursor().min + vec2(0.0, 2.0), vec2(18.0, 18.0)), Icon::Setup, theme::accent());
             ui.add_space(24.0);
-            ui.heading("Setup");
+            ui.heading("Job setup");
         });
         let mut changed = false;
         egui::CollapsingHeader::new(egui::RichText::new("Stock").strong()).default_open(true).show(ui, |ui| {
@@ -704,7 +704,7 @@ impl App {
             let kit = self.kit();
             let covered = kit.tools.iter().flat_map(|t| &t.cutting).any(|c| c.material == crate::tools::ANY || crate::tools::same_material(&c.material, &self.material));
             if !self.material.trim().is_empty() && !kit.tools.is_empty() && !covered {
-                ui.colored_label(theme::warn(), "No tool has cutting data for this material: operations need every number set.");
+                ui.colored_label(theme::warn(), "No tool has cutting data for this material: cutting steps need every number set.");
             }
             // presets of the grade
             let presets = library::find(&self.materials, &self.material).map(|(_, g)| g.presets.clone()).unwrap_or_default();
@@ -769,7 +769,7 @@ impl App {
                         .changed();
                 }
                 if raised || self.stock.force_through {
-                    ui.small(if contour { "The 2D contour cuts through the stock, so the part comes free at the end. Hold it with:" } else { "The slot goes through the stock, so the part comes free at the end. Hold it with:" });
+                    ui.small(if contour { "Cut out goes through the stock, so the part comes free at the end. Hold it with:" } else { "The slot goes through the stock, so the part comes free at the end. Hold it with:" });
                     let was = (self.tabs, self.tab_opts);
                     self.holding_ui(ui);
                     changed |= was != (self.tabs, self.tab_opts);

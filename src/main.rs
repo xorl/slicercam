@@ -343,6 +343,7 @@ impl Model {
             tabs: Vec::new(),
             cut_out_at: None,
             force_through: stock.force_through,
+            to_surface: false,
             progress: None,
         };
         (part, setup)
@@ -749,7 +750,10 @@ pub struct Sliced {
     pub warnings: Vec<String>,
     /// The first program of the second side, if there is one: the part is turned over before it.
     pub flip_at: Option<usize>,
-    /// Holding tabs, for the preview.
+    /// The first move of the second side, if there is one: from there the tool reaches up into
+    /// the stock from below, in the first side's frame.
+    pub side_b: Option<usize>,
+    /// Holding tabs, for the preview, trimmed to the stock.
     pub tabs: Vec<Tri>,
 }
 
@@ -1059,7 +1063,7 @@ impl eframe::App for App {
             match rx.try_recv() {
                 Ok(Ok(s)) => {
                     let (cut, _, min) = cam::stats(&s.moves, &s.passes, self.machine().rapid_rate);
-                    self.say(Level::Info, format!("calculated: {} programs, cutting {:.1} m, about {:.0} min", s.split.len(), cut / 1000.0, min.ceil()));
+                    self.say(Level::Info, format!("toolpaths generated: {} tool runs, cutting {:.1} m, about {:.0} min", s.split.len(), cut / 1000.0, min.ceil()));
                     for w in s.warnings.clone() {
                         self.say(Level::Warning, w);
                     }
@@ -1554,7 +1558,7 @@ impl App {
         let Some(m) = &self.model else { return };
         let ops = self.active_ops();
         if ops.is_empty() {
-            return self.error = Some("No operations are switched on: add one, or turn one on with its eye.".into());
+            return self.error = Some("No cutting steps are switched on: add one, or turn one on with its eye.".into());
         }
         let passes = match tools::resolve(&self.kit(), &self.material, &ops) {
             Ok(p) => p,
@@ -1748,14 +1752,14 @@ pub(crate) fn mesh(tris: &[Tri]) -> Arc<cad_mesh::Mesh> {
 
 fn op_label(k: OpKind) -> &'static str {
     match k {
-        OpKind::Face => "Facing",
-        OpKind::Rough => "3D clearing",
-        OpKind::Waterline => "Wall contours",
-        OpKind::Finish => "3D finishing",
-        OpKind::Drill => "Drilling",
-        OpKind::Bore => "Helical boring",
-        OpKind::Chamfer => "Countersinks",
-        OpKind::Contour => "Cutout",
+        OpKind::Face => "Face the top",
+        OpKind::Rough => "Rough out",
+        OpKind::Waterline => "Finish walls",
+        OpKind::Finish => "Finish surfaces",
+        OpKind::Drill => "Drill holes",
+        OpKind::Bore => "Bore holes",
+        OpKind::Chamfer => "Countersink",
+        OpKind::Contour => "Cut out",
     }
 }
 
@@ -1778,7 +1782,7 @@ fn slice_job(part: &[Tri], avoid: &[Tri], setup: &cam::Setup, passes: Vec<Pass>,
     let low = part.iter().flatten().map(|p| p[2]).fold(0.0, f64::min).max(-sz);
     let mid = (low + cam::top(part).unwrap_or(0.0)) / 2.0;
     // Each side's part and floor, in its own work frame.
-    let mut s = Sliced { moves: Vec::new(), passes: Vec::new(), layers: 0, split: Vec::new(), m6: String::new(), warnings: Vec::new(), flip_at: None, tabs: Vec::new() };
+    let mut s = Sliced { moves: Vec::new(), passes: Vec::new(), layers: 0, split: Vec::new(), m6: String::new(), warnings: Vec::new(), flip_at: None, side_b: None, tabs: Vec::new() };
     // Cutting through the stock is only safe when the fixture holds it up off the spoilboard
     // (some of it reaches below the stock), unless forced: then a 2D contour cuts the part free
     // at the stock's bottom, where the tabs hold it. Otherwise nothing goes all the way through.
@@ -1790,18 +1794,18 @@ fn slice_job(part: &[Tri], avoid: &[Tri], setup: &cam::Setup, passes: Vec<Pass>,
         floor = -sz + SKIN;
         s.warnings.push(format!("the stock sits on the spoilboard: {SKIN} mm is left over its bottom, no tabs. Untick it or tick Cut through anyway under Stock to cut through"));
     } else if !two_sided && contour && !may_go_through {
-        s.warnings.push("the stock sits on the spoilboard: the 2D contour stops at the part's bottom, so the part stays joined to the stock below it. Hold the stock up off the spoilboard, or tick Cut through anyway under Stock".into());
+        s.warnings.push("the stock sits on the spoilboard: Cut out stops at the part's bottom, so the part stays joined to the stock below it. Hold the stock up off the spoilboard, or tick Cut through anyway under Stock".into());
     }
     let cut_out_at = (contour && may_go_through && !two_sided).then_some(-sz);
     if !two_sided && !contour && floor > -sz + 0.01 {
-        s.warnings.push("no 2D contour: nothing cuts the part out of the stock. Tick Leave the stock round the part and press Suggest operations, or add a 2D contour, to cut it out with tabs".into());
+        s.warnings.push("no Cut out step: nothing cuts the part out of the stock. Tick Leave the stock round the part and press Suggest steps, or add a Cut out step, to cut it out with tabs".into());
     }
     let sides = if two_sided { vec![(part.to_vec(), mid), (cam::flip(part, setup.stock), -sz - mid)] } else { vec![(part.to_vec(), floor)] };
     for (k, (part, floor)) in sides.iter().enumerate() {
         // The second side's holes turned over with the part; its countersinks open downward then.
         let holes = if k == 1 { setup.holes.iter().map(|h| h.flipped(setup.stock)).collect() } else { setup.holes.clone() };
         let cones = if k == 1 { Vec::new() } else { setup.cones.clone() };
-        let mut setup = cam::Setup { floor: *floor, holes, cones, cut_out_at, ..setup.clone() };
+        let mut setup = cam::Setup { floor: *floor, holes, cones, cut_out_at, to_surface: two_sided, ..setup.clone() };
         if let Some(Ok(mut p)) = setup.progress.as_ref().map(|t| t.lock()) {
             (p.span, p.base) = (1.0 / sides.len() as f32, k as f32 / sides.len() as f32);
         }
@@ -1817,7 +1821,10 @@ fn slice_job(part: &[Tri], avoid: &[Tri], setup: &cam::Setup, passes: Vec<Pass>,
                 match opts.style {
                     cam::TabStyle::Tabs => {
                         let t = cam::tabs(part, &cam::Setup { floor: free_at, progress: None, ..setup.clone() }, d_max, &opts);
-                        s.tabs = if k == 1 { cam::flip(&t, setup.stock) } else { t.clone() };
+                        // the boxes reach out past the cutter's path, beyond the stock: shown trimmed to it
+                        let shown = if k == 1 { cam::flip(&t, setup.stock) } else { t.clone() };
+                        let trim = |p: [f64; 3]| [p[0].clamp(0.0, setup.stock[0]), p[1].clamp(0.0, setup.stock[1]), p[2].clamp(-sz, 0.0)];
+                        s.tabs = shown.iter().map(|t| [trim(t[0]), trim(t[1]), trim(t[2])]).collect();
                         setup.tabs = t;
                     }
                     cam::TabStyle::Skin => {
@@ -1837,6 +1844,9 @@ fn slice_job(part: &[Tri], avoid: &[Tri], setup: &cam::Setup, passes: Vec<Pass>,
         s.warnings.extend(plan.warnings.iter().map(|w| format!("{label}{w}")));
         let back = |p: [f64; 3]| if k == 1 { [p[0], sy - p[1], -sz - p[2]] } else { p };
         let (pass_off, layer_off) = (s.passes.len(), if k == 1 { s.layers + 1 } else { 0 });
+        if k == 1 {
+            s.side_b = Some(s.moves.len());
+        }
         s.moves.extend(plan.moves.iter().map(|m| cam::Move { p: back(m.p), pass: m.pass + pass_off, layer: m.layer + layer_off, ..*m }));
         s.layers = s.moves.iter().map(|m| m.layer).max().unwrap_or(0);
         s.passes.extend(passes.iter().cloned());
@@ -1931,6 +1941,32 @@ mod tests {
         // forced, on the spoilboard: through as well
         let s = slice_job(&block, &[], &cam::Setup { force_through: true, ..setup.clone() }, passes(), "t", tabs, false).unwrap();
         assert!((deepest(&s, OpKind::Contour) + 8.0).abs() < 1e-6 && !s.tabs.is_empty());
+    }
+
+    /// Two-sided, a thin plate under a tall block: side A clears down to the plate's top though
+    /// that is below the middle (side B can't reach it, under the plate), and both sides cut
+    /// round the plate's outline, not just the block's, so the cuts meet.
+    #[test]
+    fn two_sided_cuts_down_to_a_low_plate() {
+        use cam::tests::pass;
+        let mut part = cam::box_tris([5.0, 5.0, -16.0], [35.0, 35.0, -12.0]);
+        part.extend(cam::box_tris([15.0, 15.0, -12.0], [25.0, 25.0, 0.0]));
+        let setup = cam::Setup { stock: [40.0, 40.0, 16.0], floor: -16.0, safe_z: 5.0, res: 0.2, keep_outside: true, ..Default::default() };
+        let passes = vec![pass(OpKind::Rough, 3.0, 2.0, 0.0), pass(OpKind::Contour, 3.0, 2.0, 0.0)];
+        let s = slice_job(&part, &[], &setup, passes, "t", Some(cam::TabOpts::default()), true).unwrap();
+        let b = s.side_b.expect("two sides");
+        let side_a = &s.moves[..b];
+        // beside the block, over the plate: rows run there end to end, so look at their ends' Y
+        let over_plate = |m: &&cam::Move| !m.rapid && m.p[1] > 6.0 && m.p[1] < 13.0;
+        let rough = side_a.iter().filter(|m| s.passes[m.pass].op == OpKind::Rough).filter(over_plate).map(|m| m.p[2]).fold(0.0, f64::min);
+        assert!((rough + 12.0).abs() < 1e-6, "side A roughs over the plate down to {rough}");
+        // the cutout runs round the plate's outline on both sides, down to the middle
+        for (moves, name) in [(side_a, "A"), (&s.moves[b..], "B")] {
+            let cut: Vec<_> = moves.iter().filter(|m| !m.rapid && s.passes[m.pass].op == OpKind::Contour).collect();
+            let x_min = cut.iter().map(|m| m.p[0]).fold(f64::MAX, f64::min);
+            assert!(x_min < 5.0, "side {name}'s cutout goes round the plate, from X {x_min}");
+        }
+        assert!(!s.tabs.is_empty());
     }
 
     /// A stock box with a part inside and a jaw beside it: each body gets its role, and the

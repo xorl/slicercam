@@ -7,13 +7,16 @@ use crate::{App, op_label};
 use cad_values::Vec3;
 use egui::vec2;
 
-/// The stock top as a grid of heights, cut down by the moves played so far.
+/// The stock as two grids of heights, its top and its bottom, cut down by the moves played so
+/// far: a second side's moves (turned back into the first side's frame) cut the bottom up.
 pub struct Sim {
     stock: [f64; 3],
     nx: usize,
     ny: usize,
     res: f64,
     h: Vec<f32>,
+    /// The stock's bottom, raised where the second side cut up into it.
+    b: Vec<f32>,
     /// Moves applied so far.
     pub applied: usize,
     /// A cutting move went through the stock at rapid: the index of the first.
@@ -27,7 +30,7 @@ impl Sim {
     pub fn new(stock: [f64; 3]) -> Sim {
         let res = (stock[0] * stock[1] / MAX_CELLS).sqrt().max(0.1);
         let (nx, ny) = ((stock[0] / res).ceil() as usize + 1, (stock[1] / res).ceil() as usize + 1);
-        Sim { stock, nx, ny, res, h: vec![0.0; nx * ny], applied: 0, crash: None }
+        Sim { stock, nx, ny, res, h: vec![0.0; nx * ny], b: vec![-stock[2] as f32; nx * ny], applied: 0, crash: None }
     }
 
     pub fn fits(&self, stock: [f64; 3]) -> bool {
@@ -35,19 +38,26 @@ impl Sim {
     }
 
     /// Plays `moves` up to `upto`: onward from where it got to, or from the start when going back.
-    pub fn advance(&mut self, moves: &[Move], passes: &[Pass], upto: usize) {
+    /// From `side_b` on the tool points up, cutting the stock from below.
+    pub fn advance(&mut self, moves: &[Move], passes: &[Pass], side_b: Option<usize>, upto: usize) {
         let upto = upto.min(moves.len());
         if upto < self.applied {
             self.h.fill(0.0);
+            self.b.fill(-self.stock[2] as f32);
             (self.applied, self.crash) = (0, None);
         }
         let mut kernels: Vec<Option<Vec<(isize, isize, f32)>>> = vec![None; passes.len()];
         for i in self.applied.max(1)..upto {
             let (a, b) = (moves[i - 1], moves[i]);
+            let up = side_b.is_some_and(|f| i >= f);
+            if side_b == Some(i) {
+                // turning the part over: no move joins the two sides
+                continue;
+            }
             let k = kernels[b.pass].get_or_insert_with(|| kernel(&passes[b.pass], self.res));
             if b.rapid {
-                // a rapid below the stock still standing is a crash: note it, but cut anyway
-                if self.crash.is_none() && self.below(a.p, b.p) {
+                // a rapid through the stock still standing is a crash: note it, but cut anyway
+                if self.crash.is_none() && self.inside(a.p, b.p) {
                     self.crash = Some(i);
                 }
             }
@@ -56,59 +66,75 @@ impl Sim {
             for s in 0..=n {
                 let t = s as f64 / n as f64;
                 let p = [a.p[0] + (b.p[0] - a.p[0]) * t, a.p[1] + (b.p[1] - a.p[1]) * t, a.p[2] + (b.p[2] - a.p[2]) * t];
-                self.stamp(p, k);
+                self.stamp(p, k, up);
             }
         }
         self.applied = upto.max(self.applied);
     }
 
-    /// Whether the straight line from a to b dips below the stock still standing anywhere along
-    /// it (not just at its ends: a long rapid can cross the part between two clear points).
-    fn below(&self, a: [f64; 3], b: [f64; 3]) -> bool {
+    /// Whether the straight line from a to b passes through the stock still standing anywhere
+    /// along it (not just at its ends: a long rapid can cross the part between two clear points).
+    fn inside(&self, a: [f64; 3], b: [f64; 3]) -> bool {
         let len = ((b[0] - a[0]).powi(2) + (b[1] - a[1]).powi(2)).sqrt();
         let n = (len / self.res).ceil().max(1.0) as usize;
         (0..=n).any(|s| {
             let t = s as f64 / n as f64;
             let p = [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t];
             let (i, j) = ((p[0] / self.res).round(), (p[1] / self.res).round());
-            i >= 0.0 && j >= 0.0 && (i as usize) < self.nx && (j as usize) < self.ny && (p[2] as f32) < self.h[j as usize * self.nx + i as usize] - 0.05
+            if i < 0.0 || j < 0.0 || i as usize >= self.nx || j as usize >= self.ny {
+                return false;
+            }
+            let c = j as usize * self.nx + i as usize;
+            let z = p[2] as f32;
+            z < self.h[c] - 0.05 && z > self.b[c] + 0.05
         })
     }
 
-    fn stamp(&mut self, p: [f64; 3], k: &[(isize, isize, f32)]) {
+    fn stamp(&mut self, p: [f64; 3], k: &[(isize, isize, f32)], up: bool) {
         let (ci, cj) = ((p[0] / self.res).round() as isize, (p[1] / self.res).round() as isize);
         let z = p[2] as f32;
+        let (bottom, top) = (-self.stock[2] as f32, 0.0);
         for &(di, dj, dz) in k {
             let (i, j) = (ci + di, cj + dj);
             if i < 0 || j < 0 || i as usize >= self.nx || j as usize >= self.ny {
                 continue;
             }
-            let c = &mut self.h[j as usize * self.nx + i as usize];
-            *c = c.min(z + dz).max(-self.stock[2] as f32);
+            let c = j as usize * self.nx + i as usize;
+            if up {
+                self.b[c] = self.b[c].max(z - dz).min(top);
+            } else {
+                self.h[c] = self.h[c].min(z + dz).max(bottom);
         }
     }
 
-    /// The stock as it stands: top surface, walls and bottom, with smooth normals on top.
+    }
+
+    /// The stock as it stands: top and bottom surfaces with smooth normals, and the walls round
+    /// its edge. Where the two surfaces meet the stock is cut right through: nothing is drawn.
     pub fn mesh(&self) -> cad_mesh::Mesh {
         let mut m = cad_mesh::Mesh::default();
         let (nx, ny, r) = (self.nx, self.ny, self.res);
         let x = |i: usize| (i as f64 * r).min(self.stock[0]);
         let y = |j: usize| (j as f64 * r).min(self.stock[1]);
-        let h = |i: usize, j: usize| f64::from(self.h[j * nx + i]);
+        let floor = -self.stock[2];
+        // a point cut through has both surfaces at the bottom's height, so the two close up there
+        let lo = |i: usize, j: usize| f64::from(self.b[j * nx + i]);
+        let h = |i: usize, j: usize| f64::from(self.h[j * nx + i]).max(lo(i, j));
+        let through = |i: usize, j: usize| [(i, j), (i + 1, j), (i, j + 1), (i + 1, j + 1)].iter().all(|&(a, b)| h(a, b) <= lo(a, b) + 1e-3);
+        let flat_under = |i: usize, j: usize| [(i, j), (i + 1, j), (i, j + 1), (i + 1, j + 1)].iter().all(|&(a, b)| lo(a, b) <= floor + 1e-3);
+        let normal = |f: &dyn Fn(usize, usize) -> f64, i: usize, j: usize, s: f64| {
+            let (l, rr) = (f(i.saturating_sub(1), j), f((i + 1).min(nx - 1), j));
+            let (d, u) = (f(i, j.saturating_sub(1)), f(i, (j + 1).min(ny - 1)));
+            let n = Vec3::new(s * (l - rr), s * (d - u), s * 2.0 * r);
+            let len = (n.x * n.x + n.y * n.y + n.z * n.z).sqrt();
+            Vec3::new(n.x / len, n.y / len, n.z / len)
+        };
         for j in 0..ny {
             for i in 0..nx {
                 m.positions.push(Vec3::new(x(i), y(j), h(i, j)));
-                let (l, rr) = (h(i.saturating_sub(1), j), h((i + 1).min(nx - 1), j));
-                let (d, u) = (h(i, j.saturating_sub(1)), h(i, (j + 1).min(ny - 1)));
-                let n = Vec3::new(l - rr, d - u, 2.0 * r);
-                let len = (n.x * n.x + n.y * n.y + n.z * n.z).sqrt();
-                m.normals.push(Vec3::new(n.x / len, n.y / len, n.z / len));
+                m.normals.push(normal(&h, i, j, 1.0));
             }
         }
-        // A cell cut right through to the stock's bottom is a hole: no surface there, and no
-        // bottom under it.
-        let bottom = -self.stock[2];
-        let through = |i: usize, j: usize| [(i, j), (i + 1, j), (i, j + 1), (i + 1, j + 1)].iter().all(|&(a, b)| h(a, b) <= bottom + 1e-3);
         for j in 0..ny - 1 {
             for i in 0..nx - 1 {
                 if through(i, j) {
@@ -120,7 +146,29 @@ impl Sim {
                 m.triangles.push([a, c, d]);
             }
         }
-        // walls: a strip down each edge to the stock bottom, then the bottom
+        // the bottom where the second side cut it, facing down
+        let base = m.positions.len() as u32;
+        let cut_under = (0..ny - 1).any(|j| (0..nx - 1).any(|i| !flat_under(i, j)));
+        if cut_under {
+            for j in 0..ny {
+                for i in 0..nx {
+                    m.positions.push(Vec3::new(x(i), y(j), lo(i, j)));
+                    m.normals.push(normal(&lo, i, j, -1.0));
+                }
+            }
+            for j in 0..ny - 1 {
+                for i in 0..nx - 1 {
+                    if through(i, j) || flat_under(i, j) {
+                        continue;
+                    }
+                    let a = base + (j * nx + i) as u32;
+                    let (b, c, d) = (a + 1, a + nx as u32 + 1, a + nx as u32);
+                    m.triangles.push([a, c, b]);
+                    m.triangles.push([a, d, c]);
+                }
+            }
+        }
+        // walls: a strip down each edge to the bottom, then the flat of the bottom
         let quad = |m: &mut cad_mesh::Mesh, p: [Vec3; 4], n: Vec3| {
             let s = m.positions.len() as u32;
             m.positions.extend(p);
@@ -131,10 +179,10 @@ impl Sim {
         for i in 0..nx - 1 {
             for (j, sign) in [(0, -1.0), (ny - 1, 1.0)] {
                 let (a, b) = (Vec3::new(x(i), y(j), h(i, j)), Vec3::new(x(i + 1), y(j), h(i + 1, j)));
-                if a.z.max(b.z) <= bottom + 1e-3 {
+                let (a0, b0) = (Vec3::new(a.x, a.y, lo(i, j)), Vec3::new(b.x, b.y, lo(i + 1, j)));
+                if a.z - a0.z <= 1e-3 && b.z - b0.z <= 1e-3 {
                     continue;
                 }
-                let (a0, b0) = (Vec3::new(a.x, a.y, bottom), Vec3::new(b.x, b.y, bottom));
                 let p = if sign < 0.0 { [a0, b0, b, a] } else { [b0, a0, a, b] };
                 quad(&mut m, p, Vec3::new(0.0, sign, 0.0));
             }
@@ -142,29 +190,30 @@ impl Sim {
         for j in 0..ny - 1 {
             for (i, sign) in [(0, -1.0), (nx - 1, 1.0)] {
                 let (a, b) = (Vec3::new(x(i), y(j), h(i, j)), Vec3::new(x(i), y(j + 1), h(i, j + 1)));
-                if a.z.max(b.z) <= bottom + 1e-3 {
+                let (a0, b0) = (Vec3::new(a.x, a.y, lo(i, j)), Vec3::new(b.x, b.y, lo(i, j + 1)));
+                if a.z - a0.z <= 1e-3 && b.z - b0.z <= 1e-3 {
                     continue;
                 }
-                let (a0, b0) = (Vec3::new(a.x, a.y, bottom), Vec3::new(b.x, b.y, bottom));
                 let p = if sign > 0.0 { [a0, b0, b, a] } else { [b0, a0, a, b] };
                 quad(&mut m, p, Vec3::new(sign, 0.0, 0.0));
             }
         }
-        // the bottom, row by row, in runs of cells still there
+        // the uncut bottom, row by row, in runs of cells
         let down = Vec3::new(0.0, 0.0, -1.0);
+        let flat = |i: usize, j: usize| !through(i, j) && flat_under(i, j);
         for j in 0..ny - 1 {
             let mut i = 0;
             while i < nx - 1 {
-                if through(i, j) {
+                if !flat(i, j) {
                     i += 1;
                     continue;
                 }
                 let start = i;
-                while i < nx - 1 && !through(i, j) {
+                while i < nx - 1 && flat(i, j) {
                     i += 1;
                 }
                 let (x0, x1, y0, y1) = (x(start), x(i), y(j), y(j + 1));
-                quad(&mut m, [Vec3::new(x0, y0, bottom), Vec3::new(x0, y1, bottom), Vec3::new(x1, y1, bottom), Vec3::new(x1, y0, bottom)], down);
+                quad(&mut m, [Vec3::new(x0, y0, floor), Vec3::new(x0, y1, floor), Vec3::new(x1, y1, floor), Vec3::new(x1, y0, floor)], down);
             }
         }
         m.tri_face = vec![0; m.triangles.len()];
@@ -260,25 +309,25 @@ impl App {
     /// The right panel while previewing: what is shown, the job's numbers, the warnings.
     pub(crate) fn preview_panel(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            if theme::icon_button(ui, Icon::Up, "Back to operations").clicked() {
+            if theme::icon_button(ui, Icon::Up, "Back to the cutting steps").clicked() {
                 self.exit_preview();
             }
             ui.heading("Simulation");
         });
         let Some(s) = &self.sliced else {
-            ui.label("Calculate the operations to preview them.");
+            ui.label("Generate the toolpaths to simulate them.");
             return;
         };
         theme::section(ui, "Display");
         let d = &mut self.display;
         let mut changed = false;
-        changed |= ui.checkbox(&mut d.stock, "Stock being cut").changed();
-        changed |= ui.checkbox(&mut d.paths, "Toolpaths").changed();
+        changed |= ui.checkbox(&mut d.stock, "Material left").changed();
+        changed |= ui.checkbox(&mut d.paths, "Tool paths").changed();
         if d.paths {
             changed |= ui.checkbox(&mut d.rapids, "Rapid moves").changed();
             changed |= ui.add(egui::Slider::new(&mut self.show_layers, 0..=s.layers).text("layers")).changed();
         }
-        changed |= ui.checkbox(&mut d.part, "Finished part").changed();
+        changed |= ui.checkbox(&mut d.part, "Final part").changed();
         changed |= ui.checkbox(&mut d.tool, "Tool").changed();
         changed |= ui.checkbox(&mut d.fixtures, "Vise and fixtures").changed();
         if changed {
@@ -296,7 +345,7 @@ impl App {
             ui.label("Rapids");
             ui.label(format!("{:.1} m", rapid / 1000.0));
             ui.end_row();
-            ui.label("Programs");
+            ui.label("Tool runs");
             ui.label(s.split.len().to_string());
             ui.end_row();
         });
@@ -310,7 +359,7 @@ impl App {
         for w in &s.warnings {
             ui.colored_label(theme::warn(), format!("• {w}"));
         }
-        theme::section(ui, "Programs");
+        theme::section(ui, "Tool runs");
         let mut last = usize::MAX;
         for p in &s.passes {
             if p.tool_no != last {
@@ -372,7 +421,7 @@ impl App {
         }
         let mut open = true;
         let (mut save, mut send) = (false, false);
-        egui::Window::new("Export").open(&mut open).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+        egui::Window::new("Save G-code").open(&mut open).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
             ui.set_width(620.0);
             ui.horizontal(|ui| {
                 ui.selectable_value(&mut self.export.one_file, true, "One file, M6 tool changes");
@@ -381,7 +430,7 @@ impl App {
             ui.small(if self.export.one_file { "For gSender and controllers set up for tool changes." } else { "For GRBL senders without tool changes: pick which programs to save." });
             ui.separator();
             egui::Grid::new("programs").striped(true).num_columns(4).show(ui, |ui| {
-                for h in ["", "Program", "Operations", "Tool"] {
+                for h in ["", "Tool run", "Cutting steps", "Tool"] {
                     ui.strong(h);
                 }
                 ui.end_row();
@@ -400,7 +449,7 @@ impl App {
                 if theme::primary(ui, true, "Save…").clicked() {
                     save = true;
                 }
-                if ui.button("Send to machine →").clicked() {
+                if ui.button("Go to Machine →").clicked() {
                     send = true;
                 }
             });
@@ -499,7 +548,7 @@ mod tests {
             mv(true, [10.0, 25.0, -2.0]),
         ];
         let mut s = Sim::new([50.0, 50.0, 10.0]);
-        s.advance(&moves, &[pass(ToolKind::Flat, 6.0)], moves.len());
+        s.advance(&moves, &[pass(ToolKind::Flat, 6.0)], None, moves.len());
         assert_eq!(s.crash, Some(6));
     }
 
@@ -510,17 +559,35 @@ mod tests {
         let mv = |rapid, p| Move { rapid, p, layer: 0, pass: 0 };
         let moves = [mv(true, [10.0, 25.0, 5.0]), mv(false, [10.0, 25.0, -2.0]), mv(false, [40.0, 25.0, -2.0])];
         let mut s = Sim::new([50.0, 50.0, 10.0]);
-        s.advance(&moves, &[pass(ToolKind::Flat, 6.0)], 3);
+        s.advance(&moves, &[pass(ToolKind::Flat, 6.0)], None, 3);
         let h = |s: &Sim, x: f64, y: f64| s.h[(y / s.res).round() as usize * s.nx + (x / s.res).round() as usize];
         assert!((h(&s, 25.0, 25.0) + 2.0).abs() < 1e-4);
         assert!((h(&s, 25.0, 27.5) + 2.0).abs() < 1e-4);
         assert_eq!(h(&s, 25.0, 30.0), 0.0);
         assert_eq!(h(&s, 45.0, 25.0), 0.0);
         assert!(s.crash.is_none());
-        s.advance(&moves, &[pass(ToolKind::Flat, 6.0)], 0);
+        s.advance(&moves, &[pass(ToolKind::Flat, 6.0)], None, 0);
         assert_eq!(h(&s, 25.0, 25.0), 0.0);
         // a ball leaves a round groove: shallower off the centre line
-        s.advance(&moves, &[pass(ToolKind::Ball, 6.0)], 3);
+        s.advance(&moves, &[pass(ToolKind::Ball, 6.0)], None, 3);
         assert!(h(&s, 25.0, 27.0) > -2.0 + 0.5 && h(&s, 25.0, 27.0) < 0.0);
+    }
+
+    /// A second side's cut, turned back into the first side's frame, eats up into the stock from
+    /// below and leaves its top alone; where the two sides' cuts meet the stock is open.
+    #[test]
+    fn second_side_cuts_from_below() {
+        let mv = |rapid, p| Move { rapid, p, layer: 0, pass: 0 };
+        // side A: a slot 4 deep along X at Y 25; side B: a slot reaching 7 up from the bottom
+        // (Z -3 in side A's frame) along Y at X 10, crossing it at (10, 25)
+        let moves = [mv(true, [5.0, 25.0, 5.0]), mv(false, [5.0, 25.0, -4.0]), mv(false, [40.0, 25.0, -4.0]), mv(true, [10.0, 5.0, -15.0]), mv(false, [10.0, 5.0, -3.0]), mv(false, [10.0, 45.0, -3.0]), mv(true, [10.0, 45.0, -15.0])];
+        let mut s = Sim::new([50.0, 50.0, 10.0]);
+        s.advance(&moves, &[pass(ToolKind::Flat, 6.0)], Some(3), moves.len());
+        let at = |v: &[f32], x: f64, y: f64| v[(y / s.res).round() as usize * s.nx + (x / s.res).round() as usize];
+        assert_eq!(at(&s.h, 10.0, 40.0), 0.0, "side B leaves the top alone");
+        assert!((at(&s.b, 10.0, 40.0) + 3.0).abs() < 1e-4, "side B raises the bottom to its cut");
+        assert!((at(&s.h, 30.0, 25.0) + 4.0).abs() < 1e-4 && at(&s.b, 30.0, 25.0) == -10.0);
+        assert!(at(&s.h, 10.0, 25.0) < at(&s.b, 10.0, 25.0), "the two slots cross: open there");
+        assert!(s.crash.is_none(), "side B's rapids under the stock are no crash");
     }
 }
