@@ -1218,6 +1218,20 @@ impl App {
         }
     }
 
+    /// Write the current machine (and the tool library) now, changed or not: the Device tab's
+    /// Save, which needs no connection.
+    fn save_machine_now(&mut self) {
+        let name = self.machine().name.clone();
+        match tools::save(self.machine()) {
+            Ok(()) => {
+                (self.saved, self.seen) = (serde_json::to_vec(self.machine()).unwrap_or_default(), tools::stamp());
+                self.note = Some(format!("saved {name} to {}", tools::file_of(&name).display()));
+            }
+            Err(e) => self.error = Some(format!("Could not save {name}: {e}")),
+        }
+        self.saved_lib.clear(); // the library too, next frame
+    }
+
     fn save_settings(&mut self) {
         let r = std::fs::create_dir_all(tools::dir()).and_then(|_| std::fs::write(settings_file(), serde_json::to_vec_pretty(&self.settings).unwrap_or_default()));
         if let Err(e) = r {

@@ -431,7 +431,7 @@ pub fn dir() -> PathBuf {
     base.join("SlicerCam/machines")
 }
 
-fn file_of(name: &str) -> PathBuf {
+pub fn file_of(name: &str) -> PathBuf {
     let safe: String = name.chars().map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
     dir().join(format!("{safe}.json"))
 }
