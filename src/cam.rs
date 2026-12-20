@@ -186,6 +186,11 @@ pub struct Setup {
     pub vise_gap: f64,
     /// Tabs holding the part in the stock: obstacles like the vise, but without the gap.
     pub tabs: Vec<Tri>,
+    /// Where the 2D contour cuts the part free, below the floor: the stock's bottom, when the
+    /// fixture holds the stock off the spoilboard. None: at the floor, like everything else.
+    pub cut_out_at: Option<f64>,
+    /// Cut through the stock and add tabs even with nothing holding it off the spoilboard.
+    pub force_through: bool,
     /// Where planning has got to, for a progress bar.
     pub progress: Option<Tracker>,
 }
@@ -675,9 +680,13 @@ pub fn plan(part: &[Tri], avoid: &[Tri], setup: &Setup, passes: &[Pass]) -> Resu
     let (lo, hi) = grid(setup.stock, passes.iter().map(|p| p.d).fold(0.0, f64::max), res);
     let part_map = Heightmap::of(part, lo, hi, res, setup.floor);
     // The vise and jaws, kept `vise_gap` away from sideways (at least a cell); tabs as they are.
-    let vise = Heightmap::of(avoid, lo, hi, res, setup.floor);
-    let vise = if setup.vise_gap > res { vise.grown_by(setup.vise_gap) } else { vise.grown() };
-    let obstacles = Heightmap::of(part, lo, hi, res, setup.floor).with(&vise).with(&Heightmap::of(&setup.tabs, lo, hi, res, setup.floor));
+    let vise_at = |floor: f64| {
+        let v = Heightmap::of(avoid, lo, hi, res, floor);
+        if setup.vise_gap > res { v.grown_by(setup.vise_gap) } else { v.grown() }
+    };
+    let obstacles_at = |floor: f64, vise: &Heightmap| Heightmap::of(part, lo, hi, res, floor).with(vise).with(&Heightmap::of(&setup.tabs, lo, hi, res, floor));
+    let vise = vise_at(setup.floor);
+    let obstacles = obstacles_at(setup.floor, &vise);
     // With a cutout, the slot round the outline is its work and what lies outside it scrap: the
     // rest only works over the part, as far out as its tool's radius.
     let cutout = passes.iter().any(|p| p.op == OpKind::Contour);
@@ -910,18 +919,34 @@ pub fn plan(part: &[Tri], avoid: &[Tri], setup: &Setup, passes: &[Pass]) -> Resu
                 OpKind::Contour => {
                     // The part's outline where it meets the floor, cut level by level from the
                     // top, riding up over whatever is in the way there: the tabs.
+                    // Down to where it cuts the part free: the stock's bottom when that is allowed.
+                    let bottom = setup.cut_out_at.unwrap_or(setup.floor).min(setup.floor);
+                    let deeper = (bottom < setup.floor - 1e-9).then(|| {
+                        let v = vise_at(bottom);
+                        (Heightmap::of(part, lo, hi, res, bottom), obstacles_at(bottom, &v), v)
+                    });
+                    let (part_map, obstacles, vise) = match &deeper {
+                        Some((p, o, v)) => (p, o, v),
+                        None => (&part_map, &obstacles, &vise),
+                    };
                     let ys: Vec<f64> = (0..=(sy / res).ceil() as usize).map(|j| (j as f64 * res).min(sy)).collect();
-                    let level = setup.floor + 0.01;
-                    let cl: Vec<Vec<f64>> = ys.iter().map(|&y| xs.iter().map(|&x| cutter.z(&part_map, x, y)).collect()).collect();
-                    let loops = contours(&cl, &xs, &ys, level, &|x, y| cutter.z(&part_map, x, y));
+                    let level = bottom + 0.01;
+                    let cl: Vec<Vec<f64>> = ys.iter().map(|&y| xs.iter().map(|&x| cutter.z(part_map, x, y)).collect()).collect();
+                    let loops = contours(&cl, &xs, &ys, level, &|x, y| cutter.z(part_map, x, y));
                     let mut z = 0.0;
-                    while z > setup.floor + 1e-9 {
-                        z = (z - p.step_down).max(setup.floor);
+                    // how much of the way round, at the bottom, the vise keeps it from
+                    let (mut blocked, mut round) = (0usize, 0usize);
+                    while z > bottom + 1e-9 {
+                        z = (z - p.step_down).max(bottom);
                         for (k, lp) in loops.iter().enumerate() {
                             if !outer(&loops, k) {
                                 continue;
                             }
-                            let route: Vec<[f64; 3]> = lp.iter().map(|q| [q[0], q[1], z.max(cutter.z(&obstacles, q[0], q[1]))]).collect();
+                            let route: Vec<[f64; 3]> = lp.iter().map(|q| [q[0], q[1], z.max(cutter.z(obstacles, q[0], q[1]))]).collect();
+                            if z <= bottom + 1e-9 {
+                                round += lp.len();
+                                blocked += lp.iter().filter(|q| cutter.z(vise, q[0], q[1]) > z + 0.01).count();
+                            }
                             if !route.iter().any(|q| cutter.z(&stock, q[0], q[1]) > q[2] + 0.01) {
                                 continue;
                             }
@@ -932,6 +957,15 @@ pub fn plan(part: &[Tri], avoid: &[Tri], setup: &Setup, passes: &[Pass]) -> Resu
                             route[1..].iter().for_each(|&q| path.push(false, q, layer, n));
                         }
                         layer += 1;
+                    }
+                    if blocked > 0 {
+                        warnings.push(format!(
+                            "{}: the cut round the part stays above the vise for {:.0}% of the way round, so it doesn't go through there: the part is too close to the jaws for a {:.2} mm tool and the {:.1} mm gap. Use wider stock, a smaller tool or a smaller gap",
+                            p.tool_name,
+                            100.0 * blocked as f64 / round.max(1) as f64,
+                            p.d,
+                            setup.vise_gap
+                        ));
                     }
                 }
                 OpKind::Finish => {
@@ -1256,10 +1290,10 @@ pub fn stats(moves: &[Move], passes: &[Pass], rapid_rate: f64) -> (f64, f64, f64
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    fn pass(op: OpKind, d: f64, stepover: f64, leave: f64) -> Pass {
+    pub(crate) fn pass(op: OpKind, d: f64, stepover: f64, leave: f64) -> Pass {
         Pass {
             op,
             tool_name: format!("{d}"),

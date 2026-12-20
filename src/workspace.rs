@@ -775,10 +775,18 @@ impl App {
                 .checkbox(&mut self.stock.keep_outside, "Leave the stock round the part")
                 .on_hover_text("Cut only a slot round the part, 1.5 tools wide, instead of clearing all the stock outside it. Quicker, and it leaves a frame for the vise to hold.")
                 .changed();
-            if self.stock.keep_outside {
-                let through = self.model.as_ref().is_some_and(|m| self.stock.part_at[2] + m.size()[2] >= self.stock.size[2] - 0.01);
-                if through {
-                    ui.small("The slot goes through the stock, so the part comes free at the end. Hold it with:");
+            let contour = self.ops.iter().any(|o| o.enabled && o.kind == crate::cam::OpKind::Contour);
+            let to_bottom = self.model.as_ref().is_some_and(|m| self.stock.part_at[2] + m.size()[2] >= self.stock.size[2] - 0.01);
+            if self.stock.keep_outside || contour || to_bottom {
+                let raised = crate::off_spoilboard(&self.avoid(), self.stock.size[2]);
+                if !raised {
+                    changed |= ui
+                        .checkbox(&mut self.stock.force_through, "Cut through anyway")
+                        .on_hover_text("Nothing holds the stock up off the spoilboard, so nothing cuts through it: a skin is left over the bottom. Tick to cut through into the spoilboard and hold the part with tabs.")
+                        .changed();
+                }
+                if raised || self.stock.force_through {
+                    ui.small(if contour { "The 2D contour cuts through the stock, so the part comes free at the end. Hold it with:" } else { "The slot goes through the stock, so the part comes free at the end. Hold it with:" });
                     let was = (self.tabs, self.tab_opts);
                     self.holding_ui(ui);
                     changed |= was != (self.tabs, self.tab_opts);
@@ -786,7 +794,7 @@ impl App {
                         ui.colored_label(theme::warn(), "Nothing holds the part once the slot is through.");
                     }
                 } else {
-                    ui.small("The part stays joined to the stock below it; cut it off after.");
+                    ui.small("The stock sits on the spoilboard, so nothing cuts through it: the part stays joined to the stock below it; cut it off after.");
                 }
             }
         });
