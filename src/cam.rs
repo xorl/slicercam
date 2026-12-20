@@ -97,6 +97,20 @@ pub struct Op {
     /// Finishing only: leave steep walls (over 45°) to a waterline pass.
     #[serde(default)]
     pub shallow_only: bool,
+    /// Switched off: kept in the job, but not cut.
+    #[serde(default = "yes")]
+    pub enabled: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+
+impl Op {
+    /// A new operation of `kind` with `tool`, every number from the tool's cutting data.
+    pub fn new(kind: OpKind, tool: &str) -> Op {
+        Op { kind, tool: tool.into(), step_down: None, stepover: None, feed: None, plunge: None, rpm: None, leave: 0.0, shallow_only: false, enabled: true }
+    }
 }
 
 /// How the part is held once the cut frees it.

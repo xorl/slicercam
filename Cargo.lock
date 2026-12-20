@@ -6014,6 +6014,7 @@ checksum = "0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5"
 name = "slicercam"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "cad-mesh",
  "cad-values",
  "eframe",
@@ -6023,6 +6024,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serialport",
+ "sha1 0.10.7",
  "solidcraft-engine",
  "solidcraft-engine-app",
  "solidcraft-viewport",

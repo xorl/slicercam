@@ -1,0 +1,452 @@
+//! Preview: the stock cut away move by move (a height map swept by each cutter's profile), the
+//! playback controls, and the export dialog.
+
+use crate::cam::{Move, Pass, ToolKind};
+use crate::theme::{self, Icon};
+use crate::{App, op_label};
+use cad_values::Vec3;
+use egui::vec2;
+
+/// The stock top as a grid of heights, cut down by the moves played so far.
+pub struct Sim {
+    stock: [f64; 3],
+    nx: usize,
+    ny: usize,
+    res: f64,
+    h: Vec<f32>,
+    /// Moves applied so far.
+    pub applied: usize,
+    /// A cutting move went through the stock at rapid: the index of the first.
+    pub crash: Option<usize>,
+}
+
+/// Cells at most this many: finer looks better, coarser plays faster.
+const MAX_CELLS: f64 = 160_000.0;
+
+impl Sim {
+    pub fn new(stock: [f64; 3]) -> Sim {
+        let res = (stock[0] * stock[1] / MAX_CELLS).sqrt().max(0.1);
+        let (nx, ny) = ((stock[0] / res).ceil() as usize + 1, (stock[1] / res).ceil() as usize + 1);
+        Sim { stock, nx, ny, res, h: vec![0.0; nx * ny], applied: 0, crash: None }
+    }
+
+    pub fn fits(&self, stock: [f64; 3]) -> bool {
+        self.stock == stock
+    }
+
+    /// Plays `moves` up to `upto`: onward from where it got to, or from the start when going back.
+    pub fn advance(&mut self, moves: &[Move], passes: &[Pass], upto: usize) {
+        let upto = upto.min(moves.len());
+        if upto < self.applied {
+            self.h.fill(0.0);
+            (self.applied, self.crash) = (0, None);
+        }
+        let mut kernels: Vec<Option<Vec<(isize, isize, f32)>>> = vec![None; passes.len()];
+        for i in self.applied.max(1)..upto {
+            let (a, b) = (moves[i - 1], moves[i]);
+            let k = kernels[b.pass].get_or_insert_with(|| kernel(&passes[b.pass], self.res));
+            if b.rapid {
+                // a rapid below the stock still standing is a crash: note it, but cut anyway
+                if self.crash.is_none() && self.below(a.p, b.p) {
+                    self.crash = Some(i);
+                }
+            }
+            let len = ((b.p[0] - a.p[0]).powi(2) + (b.p[1] - a.p[1]).powi(2)).sqrt();
+            let n = (len / (self.res * 0.7)).ceil().max(1.0) as usize;
+            for s in 0..=n {
+                let t = s as f64 / n as f64;
+                let p = [a.p[0] + (b.p[0] - a.p[0]) * t, a.p[1] + (b.p[1] - a.p[1]) * t, a.p[2] + (b.p[2] - a.p[2]) * t];
+                self.stamp(p, k);
+            }
+        }
+        self.applied = upto.max(self.applied);
+    }
+
+    fn below(&self, a: [f64; 3], b: [f64; 3]) -> bool {
+        [a, b].iter().any(|p| {
+            let (i, j) = ((p[0] / self.res).round(), (p[1] / self.res).round());
+            i >= 0.0 && j >= 0.0 && (i as usize) < self.nx && (j as usize) < self.ny && (p[2] as f32) < self.h[j as usize * self.nx + i as usize] - 0.05
+        })
+    }
+
+    fn stamp(&mut self, p: [f64; 3], k: &[(isize, isize, f32)]) {
+        let (ci, cj) = ((p[0] / self.res).round() as isize, (p[1] / self.res).round() as isize);
+        let z = p[2] as f32;
+        for &(di, dj, dz) in k {
+            let (i, j) = (ci + di, cj + dj);
+            if i < 0 || j < 0 || i as usize >= self.nx || j as usize >= self.ny {
+                continue;
+            }
+            let c = &mut self.h[j as usize * self.nx + i as usize];
+            *c = c.min(z + dz).max(-self.stock[2] as f32);
+        }
+    }
+
+    /// The stock as it stands: top surface, walls and bottom, with smooth normals on top.
+    pub fn mesh(&self) -> cad_mesh::Mesh {
+        let mut m = cad_mesh::Mesh::default();
+        let (nx, ny, r) = (self.nx, self.ny, self.res);
+        let x = |i: usize| (i as f64 * r).min(self.stock[0]);
+        let y = |j: usize| (j as f64 * r).min(self.stock[1]);
+        let h = |i: usize, j: usize| f64::from(self.h[j * nx + i]);
+        for j in 0..ny {
+            for i in 0..nx {
+                m.positions.push(Vec3::new(x(i), y(j), h(i, j)));
+                let (l, rr) = (h(i.saturating_sub(1), j), h((i + 1).min(nx - 1), j));
+                let (d, u) = (h(i, j.saturating_sub(1)), h(i, (j + 1).min(ny - 1)));
+                let n = Vec3::new(l - rr, d - u, 2.0 * r);
+                let len = (n.x * n.x + n.y * n.y + n.z * n.z).sqrt();
+                m.normals.push(Vec3::new(n.x / len, n.y / len, n.z / len));
+            }
+        }
+        for j in 0..ny - 1 {
+            for i in 0..nx - 1 {
+                let a = (j * nx + i) as u32;
+                let (b, c, d) = (a + 1, a + nx as u32 + 1, a + nx as u32);
+                m.triangles.push([a, b, c]);
+                m.triangles.push([a, c, d]);
+            }
+        }
+        // walls: a strip down each edge to the stock bottom, then the bottom
+        let bottom = -self.stock[2];
+        let quad = |m: &mut cad_mesh::Mesh, p: [Vec3; 4], n: Vec3| {
+            let s = m.positions.len() as u32;
+            m.positions.extend(p);
+            m.normals.extend([n; 4]);
+            m.triangles.push([s, s + 1, s + 2]);
+            m.triangles.push([s, s + 2, s + 3]);
+        };
+        for i in 0..nx - 1 {
+            for (j, sign) in [(0, -1.0), (ny - 1, 1.0)] {
+                let (a, b) = (Vec3::new(x(i), y(j), h(i, j)), Vec3::new(x(i + 1), y(j), h(i + 1, j)));
+                let (a0, b0) = (Vec3::new(a.x, a.y, bottom), Vec3::new(b.x, b.y, bottom));
+                let p = if sign < 0.0 { [a0, b0, b, a] } else { [b0, a0, a, b] };
+                quad(&mut m, p, Vec3::new(0.0, sign, 0.0));
+            }
+        }
+        for j in 0..ny - 1 {
+            for (i, sign) in [(0, -1.0), (nx - 1, 1.0)] {
+                let (a, b) = (Vec3::new(x(i), y(j), h(i, j)), Vec3::new(x(i), y(j + 1), h(i, j + 1)));
+                let (a0, b0) = (Vec3::new(a.x, a.y, bottom), Vec3::new(b.x, b.y, bottom));
+                let p = if sign > 0.0 { [a0, b0, b, a] } else { [b0, a0, a, b] };
+                quad(&mut m, p, Vec3::new(sign, 0.0, 0.0));
+            }
+        }
+        let (sx, sy) = (self.stock[0], self.stock[1]);
+        quad(&mut m, [Vec3::new(0.0, 0.0, bottom), Vec3::new(0.0, sy, bottom), Vec3::new(sx, sy, bottom), Vec3::new(sx, 0.0, bottom)], Vec3::new(0.0, 0.0, -1.0));
+        m.tri_face = vec![0; m.triangles.len()];
+        m
+    }
+}
+
+/// Cells under the cutter and how far each sits above its tip.
+fn kernel(p: &Pass, res: f64) -> Vec<(isize, isize, f32)> {
+    let rad = p.d / 2.0;
+    let n = (rad / res).ceil() as isize;
+    let mut k = Vec::new();
+    for dj in -n..=n {
+        for di in -n..=n {
+            let r = ((di * di + dj * dj) as f64).sqrt() * res;
+            if r > rad + res * 0.5 {
+                continue;
+            }
+            let r = r.min(rad);
+            let dz = match p.tool {
+                ToolKind::Flat => 0.0,
+                ToolKind::Ball => rad - (rad * rad - r * r).max(0.0).sqrt(),
+                ToolKind::Drill | ToolKind::Chamfer => {
+                    let half = (p.angle.unwrap_or(if p.tool == ToolKind::Drill { 118.0 } else { 90.0 }) / 2.0).to_radians();
+                    ((r - p.tip_d / 2.0).max(0.0)) / half.tan().max(1e-3)
+                }
+            };
+            k.push((di, dj, dz as f32));
+        }
+    }
+    k
+}
+
+/// A cutter as a mesh standing on its tip at `p`: a cylinder for the flutes and the shank.
+pub fn tool_mesh(p: [f64; 3], d: f64, length: f64) -> cad_mesh::Mesh {
+    let mut m = cad_mesh::Mesh::default();
+    let (r, n) = (d / 2.0, 24);
+    for k in 0..n {
+        let (t0, t1) = (k as f64 / n as f64 * std::f64::consts::TAU, (k + 1) as f64 / n as f64 * std::f64::consts::TAU);
+        let (c0, s0, c1, s1) = (t0.cos(), t0.sin(), t1.cos(), t1.sin());
+        let s = m.positions.len() as u32;
+        let v = |c: f64, sn: f64, z: f64| Vec3::new(p[0] + r * c, p[1] + r * sn, p[2] + z);
+        m.positions.extend([v(c0, s0, 0.0), v(c1, s1, 0.0), v(c1, s1, length), v(c0, s0, length)]);
+        m.normals.extend([Vec3::new(c0, s0, 0.0), Vec3::new(c1, s1, 0.0), Vec3::new(c1, s1, 0.0), Vec3::new(c0, s0, 0.0)]);
+        m.triangles.push([s, s + 1, s + 2]);
+        m.triangles.push([s, s + 2, s + 3]);
+        // the tip disc
+        let c = m.positions.len() as u32;
+        m.positions.extend([Vec3::new(p[0], p[1], p[2]), v(c1, s1, 0.0), v(c0, s0, 0.0)]);
+        m.normals.extend([Vec3::new(0.0, 0.0, -1.0); 3]);
+        m.triangles.push([c, c + 1, c + 2]);
+    }
+    m.tri_face = vec![0; m.triangles.len()];
+    m
+}
+
+/// What the preview shows.
+#[derive(Clone, Copy)]
+pub struct Display {
+    pub stock: bool,
+    pub paths: bool,
+    pub part: bool,
+    pub tool: bool,
+    pub fixtures: bool,
+    pub rapids: bool,
+}
+
+impl Default for Display {
+    fn default() -> Self {
+        Display { stock: true, paths: false, part: false, tool: true, fixtures: true, rapids: false }
+    }
+}
+
+/// The export dialog's choices.
+pub struct ExportState {
+    pub open: bool,
+    /// One file with M6 tool changes, or one file per tool.
+    pub one_file: bool,
+    pub chosen: Vec<bool>,
+}
+
+impl Default for ExportState {
+    fn default() -> Self {
+        ExportState { open: false, one_file: true, chosen: Vec::new() }
+    }
+}
+
+fn time(min: f64) -> String {
+    format!("{}h {:02}m", (min / 60.0) as u32, (min % 60.0).ceil() as u32)
+}
+
+impl App {
+    /// The right panel while previewing: what is shown, the job's numbers, the warnings.
+    pub(crate) fn preview_panel(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            if theme::icon_button(ui, Icon::Up, "Back to operations").clicked() {
+                self.exit_preview();
+            }
+            ui.heading("Preview");
+        });
+        let Some(s) = &self.sliced else {
+            ui.label("Calculate the operations to preview them.");
+            return;
+        };
+        theme::section(ui, "Display");
+        let d = &mut self.display;
+        let mut changed = false;
+        changed |= ui.checkbox(&mut d.stock, "Stock being cut").changed();
+        changed |= ui.checkbox(&mut d.paths, "Toolpaths").changed();
+        if d.paths {
+            changed |= ui.checkbox(&mut d.rapids, "Rapid moves").changed();
+            changed |= ui.add(egui::Slider::new(&mut self.show_layers, 0..=s.layers).text("layers")).changed();
+        }
+        changed |= ui.checkbox(&mut d.part, "Finished part").changed();
+        changed |= ui.checkbox(&mut d.tool, "Tool").changed();
+        changed |= ui.checkbox(&mut d.fixtures, "Vise and fixtures").changed();
+        if changed {
+            self.dirty = true;
+        }
+        theme::section(ui, "Job");
+        let (cut, rapid, min) = crate::cam::stats(&s.moves, &s.passes, self.machine().rapid_rate);
+        egui::Grid::new("job stats").num_columns(2).show(ui, |ui| {
+            ui.label("Estimated time");
+            ui.strong(time(min));
+            ui.end_row();
+            ui.label("Cutting");
+            ui.label(format!("{:.1} m", cut / 1000.0));
+            ui.end_row();
+            ui.label("Rapids");
+            ui.label(format!("{:.1} m", rapid / 1000.0));
+            ui.end_row();
+            ui.label("Programs");
+            ui.label(s.split.len().to_string());
+            ui.end_row();
+        });
+        ui.small("At programmed feeds; acceleration makes it longer.");
+        if let Some(i) = self.sim.as_ref().and_then(|m| m.crash) {
+            ui.colored_label(theme::ERR, format!("A rapid move goes through stock at move {i}: check the safe height."));
+        }
+        if s.flip_at.is_some() {
+            ui.colored_label(theme::WARN, "Two-sided: the part is turned over front to back half-way.");
+        }
+        for w in &s.warnings {
+            ui.colored_label(theme::WARN, format!("• {w}"));
+        }
+        theme::section(ui, "Programs");
+        let mut last = usize::MAX;
+        for p in &s.passes {
+            if p.tool_no != last {
+                ui.strong(format!("T{} {}", p.tool_no, p.tool_name));
+                last = p.tool_no;
+            }
+            ui.weak(format!("   {}: {:.0} mm/min, {:.0} rpm", op_label(p.op), p.feed, p.rpm));
+        }
+    }
+
+    /// Play, pause, scrub and speed, over the bottom of the 3D view.
+    pub(crate) fn playback_bar(&mut self, ui: &mut egui::Ui, rect: egui::Rect) {
+        let Some(s) = &self.sliced else { return };
+        let n = s.moves.len();
+        let bar = egui::Rect::from_center_size(egui::pos2(rect.center().x, rect.bottom() - 34.0), vec2((rect.width() - 40.0).min(760.0), 44.0));
+        let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(bar));
+        egui::Frame::new().fill(theme::PANEL).corner_radius(10.0).stroke(egui::Stroke::new(1.0, theme::LINE)).inner_margin(egui::Margin::symmetric(12, 8)).show(&mut ui, |ui| {
+            ui.horizontal(|ui| {
+                let icon = if self.playing { Icon::Pause } else { Icon::Play };
+                if theme::icon_button(ui, icon, if self.playing { "Pause" } else { "Play" }).clicked() {
+                    if !self.playing && self.shown >= n {
+                        self.shown = 0;
+                    }
+                    self.playing = !self.playing;
+                }
+                if theme::icon_button(ui, Icon::Stop, "Show the finished job").clicked() {
+                    (self.playing, self.shown, self.dirty) = (false, usize::MAX, true);
+                }
+                let mut at = self.shown.min(n);
+                ui.spacing_mut().slider_width = (ui.available_width() - 250.0).max(80.0);
+                if ui.add(egui::Slider::new(&mut at, 0..=n).show_value(false)).changed() {
+                    (self.shown, self.playing, self.dirty) = (at, false, true);
+                }
+                let label = s.moves.get(at.max(1) - 1).filter(|_| at < n).map_or("done".to_string(), |m| {
+                    let p = &s.passes[m.pass];
+                    format!("T{} {} · Z {:.2}", p.tool_no, op_label(p.op), m.p[2])
+                });
+                ui.label(egui::RichText::new(label).small());
+                egui::ComboBox::from_id_salt("speed").width(70.0).selected_text(format!("{}×", self.play_rate / 100.0)).show_ui(ui, |ui| {
+                    for r in [25.0, 100.0, 400.0, 1600.0, 6400.0] {
+                        ui.selectable_value(&mut self.play_rate, r, format!("{}×", r / 100.0));
+                    }
+                });
+            });
+        });
+    }
+
+    /// The export dialog: which programs, one file or one per tool, save or send.
+    pub(crate) fn export_window(&mut self, ctx: &egui::Context) {
+        if !self.export.open {
+            return;
+        }
+        let Some(s) = &self.sliced else {
+            self.export.open = false;
+            return;
+        };
+        if self.export.chosen.len() != s.split.len() {
+            self.export.chosen = vec![true; s.split.len()];
+        }
+        let mut open = true;
+        let (mut save, mut send) = (false, false);
+        egui::Window::new("Export").open(&mut open).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+            ui.set_width(620.0);
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut self.export.one_file, true, "One file, M6 tool changes");
+                ui.selectable_value(&mut self.export.one_file, false, "One file per tool");
+            });
+            ui.small(if self.export.one_file { "For gSender and controllers set up for tool changes." } else { "For GRBL senders without tool changes: pick which programs to save." });
+            ui.separator();
+            egui::Grid::new("programs").striped(true).num_columns(4).show(ui, |ui| {
+                for h in ["", "Program", "Operations", "Tool"] {
+                    ui.strong(h);
+                }
+                ui.end_row();
+                for (i, (name, _)) in s.split.iter().enumerate() {
+                    ui.add_enabled(!self.export.one_file, egui::Checkbox::without_text(&mut self.export.chosen[i]));
+                    ui.label(format!("{}", i + 1));
+                    let tool = name.rsplit(": ").next().unwrap_or(name);
+                    let ops: Vec<&str> = s.passes.iter().filter(|p| p.tool_name == tool).map(|p| op_label(p.op)).collect();
+                    ui.label(ops.join(", "));
+                    ui.label(name);
+                    ui.end_row();
+                }
+            });
+            ui.separator();
+            ui.horizontal(|ui| {
+                if theme::primary(ui, true, "Save…").clicked() {
+                    save = true;
+                }
+                if ui.button("Send to machine →").clicked() {
+                    send = true;
+                }
+            });
+        });
+        let name = self.model.as_ref().map_or("job".to_string(), |m| m.name.clone());
+        if save {
+            if self.export.one_file {
+                if let Some(path) = rfd::FileDialog::new().add_filter("G-code", &["nc", "gcode", "ngc"]).set_file_name(format!("{name}.nc")).save_file() {
+                    self.note = Some(match std::fs::write(&path, &s.m6) {
+                        Ok(()) => format!("saved {}", path.display()),
+                        Err(e) => format!("Could not save: {e}"),
+                    });
+                    open = false;
+                }
+            } else if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                let mut n = 0;
+                for (i, (tool, g)) in s.split.iter().enumerate().filter(|(i, _)| self.export.chosen[*i]) {
+                    let safe: String = tool.chars().map(|c| if c.is_alphanumeric() { c } else { '_' }).collect();
+                    match std::fs::write(dir.join(format!("{name}_T{}_{safe}.nc", i + 1)), g) {
+                        Ok(()) => n += 1,
+                        Err(e) => self.error = Some(format!("Could not save: {e}")),
+                    }
+                }
+                self.note = Some(format!("saved {n} programs in {}", dir.display()));
+                open = false;
+            }
+        }
+        if send {
+            (self.tab, open) = (crate::Tab::Device, false);
+        }
+        self.export.open = open;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cam::OpKind;
+
+    fn pass(tool: ToolKind, d: f64) -> Pass {
+        Pass {
+            op: OpKind::Rough,
+            tool_name: "t".into(),
+            tool_no: 1,
+            tool,
+            d,
+            flute_len: None,
+            angle: None,
+            tip_d: 0.0,
+            center_cutting: true,
+            ramp_angle: None,
+            step_down: 1.0,
+            stepover: 1.0,
+            leave: 0.0,
+            shallow_only: false,
+            feed: 100.0,
+            plunge: 100.0,
+            rpm: 1000.0,
+        }
+    }
+
+    /// A 6 mm flat cutting a slot 2 deep along X leaves a 6 mm wide groove, nothing else; going
+    /// back to the start puts the stock back.
+    #[test]
+    fn cuts_a_slot() {
+        let mv = |rapid, p| Move { rapid, p, layer: 0, pass: 0 };
+        let moves = [mv(true, [10.0, 25.0, 5.0]), mv(false, [10.0, 25.0, -2.0]), mv(false, [40.0, 25.0, -2.0])];
+        let mut s = Sim::new([50.0, 50.0, 10.0]);
+        s.advance(&moves, &[pass(ToolKind::Flat, 6.0)], 3);
+        let h = |s: &Sim, x: f64, y: f64| s.h[(y / s.res).round() as usize * s.nx + (x / s.res).round() as usize];
+        assert!((h(&s, 25.0, 25.0) + 2.0).abs() < 1e-4);
+        assert!((h(&s, 25.0, 27.5) + 2.0).abs() < 1e-4);
+        assert_eq!(h(&s, 25.0, 30.0), 0.0);
+        assert_eq!(h(&s, 45.0, 25.0), 0.0);
+        assert!(s.crash.is_none());
+        s.advance(&moves, &[pass(ToolKind::Flat, 6.0)], 0);
+        assert_eq!(h(&s, 25.0, 25.0), 0.0);
+        // a ball leaves a round groove: shallower off the centre line
+        s.advance(&moves, &[pass(ToolKind::Ball, 6.0)], 3);
+        assert!(h(&s, 25.0, 27.0) > -2.0 + 0.5 && h(&s, 25.0, 27.0) < 0.0);
+    }
+}

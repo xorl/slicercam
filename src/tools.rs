@@ -123,6 +123,12 @@ pub struct Machine {
     pub max_rpm: f64,
     #[serde(default)]
     pub tools: Vec<Tool>,
+    /// The camera watching it: an RTSP address (with its login), or empty.
+    #[serde(default)]
+    pub camera: String,
+    /// The probe plate's thickness, for zeroing Z with a touch plate, mm.
+    #[serde(default)]
+    pub probe_plate: Option<f64>,
 }
 
 impl Machine {
@@ -139,6 +145,8 @@ impl Machine {
             travel: [300.0, 300.0, 80.0],
             max_rpm: 24000.0,
             tools: Vec::new(),
+            camera: String::new(),
+            probe_plate: None,
         }
     }
 
@@ -265,7 +273,7 @@ pub fn auto_ops(m: &Machine, material: &str, part: &[Tri], avoid: &[Tri], setup:
             m.name
         ));
     };
-    let op = |kind, t: &Tool, leave| Op { kind, tool: t.name.clone(), step_down: None, stepover: None, feed: None, plunge: None, rpm: None, leave, shallow_only: false };
+    let op = |kind, t: &Tool, leave| Op { leave, ..Op::new(kind, &t.name) };
     let (mut ops, mut notes) = (Vec::new(), Vec::new());
     // Facing skims the top; more than that is roughing's work.
     if part_top < -1.0 - 1e-9 {
@@ -673,7 +681,7 @@ mod tests {
         let row = |op, feed| Cutting { material: "oak".into(), op, feed, plunge: Some(300.0), rpm: 18000.0, step_down: Some(2.0), stepover: Some(2.5), ..Default::default() };
         let tool = |name: &str, d| Tool { name: name.into(), kind: ToolKind::Flat, diameter: d, center_cutting: Some(true), cutting: vec![row(Some(OpKind::Rough), 1500.0), row(Some(OpKind::Finish), 1000.0)], ..Default::default() };
         m.tools = vec![tool("6mm", 6.0), tool("3mm", 3.0)];
-        let op = |kind, t: &str| Op { kind, tool: t.into(), step_down: None, stepover: None, feed: None, plunge: None, rpm: None, leave: 0.0, shallow_only: false };
+        let op = |kind, t: &str| Op::new(kind, t);
         let ops = [op(OpKind::Rough, "6mm"), op(OpKind::Rough, "3mm"), op(OpKind::Finish, "6mm")];
         let p = resolve(&m, "Oak", &ops).unwrap();
         let got: Vec<_> = p.iter().map(|p| (p.tool_name.as_str(), p.tool_no, p.op, p.feed)).collect();
