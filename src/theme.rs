@@ -3,36 +3,208 @@
 
 use egui::{Color32, CornerRadius, Pos2, Rect, Response, Sense, Shape, Stroke, StrokeKind, Ui, Vec2, pos2, vec2};
 
-pub const ACCENT: Color32 = Color32::from_rgb(28, 116, 232);
-pub const ACCENT_SOFT: Color32 = Color32::from_rgb(224, 236, 252);
-pub const INK: Color32 = Color32::from_rgb(38, 40, 46);
-pub const MUTED: Color32 = Color32::from_rgb(120, 124, 134);
-pub const LINE: Color32 = Color32::from_rgb(222, 224, 229);
-pub const PANEL: Color32 = Color32::from_rgb(255, 255, 255);
-pub const WARN: Color32 = Color32::from_rgb(196, 120, 0);
-pub const ERR: Color32 = Color32::from_rgb(200, 50, 50);
-pub const OK: Color32 = Color32::from_rgb(30, 150, 80);
+/// The colours of a theme.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Palette {
+    pub dark: bool,
+    /// Panels and windows.
+    pub panel: Color32,
+    /// Text fields and other sunken areas.
+    pub field: Color32,
+    /// Buttons at rest.
+    pub widget: Color32,
+    /// Buttons under the pointer.
+    pub hover: Color32,
+    pub line: Color32,
+    pub ink: Color32,
+    pub muted: Color32,
+    pub accent: Color32,
+    /// A faint tint of the accent: selected rows, pressed buttons.
+    pub accent_soft: Color32,
+    /// Text on the accent.
+    pub on_accent: Color32,
+    pub ok: Color32,
+    pub warn: Color32,
+    pub err: Color32,
+    /// The 3D view's background, top to bottom.
+    pub view_top: Color32,
+    pub view_bottom: Color32,
+}
 
-/// Light visuals with roomier spacing, applied once at start.
-pub fn apply(ctx: &egui::Context, dark: bool) {
+const fn hex(c: u32) -> Color32 {
+    Color32::from_rgb((c >> 16) as u8, (c >> 8) as u8, c as u8)
+}
+
+/// SlicerCam's own light look, the default.
+const LIGHT: Palette = Palette {
+    dark: false,
+    panel: hex(0xffffff),
+    field: hex(0xf6f7f9),
+    widget: hex(0xf2f3f6),
+    hover: hex(0xe8ecf4),
+    line: hex(0xdee0e5),
+    ink: hex(0x26282e),
+    muted: hex(0x787c86),
+    accent: hex(0x1c74e8),
+    accent_soft: hex(0xe0ecfc),
+    on_accent: hex(0xffffff),
+    ok: hex(0x1e9650),
+    warn: hex(0xc47800),
+    err: hex(0xc83232),
+    view_top: hex(0xf2f3f6),
+    view_bottom: hex(0xdedfe2),
+};
+
+/// The themes on offer: id, name, colours. Besides SlicerCam's own two, these are the colour
+/// values of published themes (credits and licences in THIRD_PARTY_NOTICES.txt): Tokyo Night
+/// (enkia, MIT) and its Day variant (folke/tokyonight.nvim, Apache-2.0), Dracula, Nord,
+/// Gruvbox, Catppuccin and Solarized (all MIT).
+pub const THEMES: &[(&str, &str, Palette)] = &[
+    ("light", "Default", LIGHT),
+    (
+        "dark",
+        "Default dark",
+        Palette { dark: true, panel: hex(0x1b1b1b), field: hex(0x0a0a0a), widget: hex(0x3c3c3c), hover: hex(0x464646), line: hex(0x3c3c3c), ink: hex(0xdcdcdc), muted: hex(0x8c9099), accent: hex(0x1c74e8), accent_soft: hex(0x223a5c), on_accent: hex(0xffffff), ok: hex(0x3cc878), warn: hex(0xe0a030), err: hex(0xe86060), view_top: hex(0x343538), view_bottom: hex(0x18191c) },
+    ),
+    (
+        "tokyonight",
+        "Tokyo Night",
+        Palette { dark: true, panel: hex(0x1a1b26), field: hex(0x16161e), widget: hex(0x292e42), hover: hex(0x343a55), line: hex(0x414868), ink: hex(0xc0caf5), muted: hex(0x8089b3), accent: hex(0x7aa2f7), accent_soft: hex(0x283457), on_accent: hex(0x1a1b26), ok: hex(0x9ece6a), warn: hex(0xe0af68), err: hex(0xf7768e), view_top: hex(0x24283b), view_bottom: hex(0x16161e) },
+    ),
+    (
+        "tokyonight-day",
+        "Tokyo Night Day",
+        Palette { dark: false, panel: hex(0xe1e2e7), field: hex(0xd0d5e3), widget: hex(0xc4c8da), hover: hex(0xb7c1e3), line: hex(0xa8aecb), ink: hex(0x3760bf), muted: hex(0x6172b0), accent: hex(0x2e7de9), accent_soft: hex(0xb7c1e3), on_accent: hex(0xffffff), ok: hex(0x587539), warn: hex(0x8c6c3e), err: hex(0xf52a65), view_top: hex(0xe9e9ed), view_bottom: hex(0xc4c8da) },
+    ),
+    (
+        "dracula",
+        "Dracula",
+        Palette { dark: true, panel: hex(0x282a36), field: hex(0x21222c), widget: hex(0x343746), hover: hex(0x44475a), line: hex(0x44475a), ink: hex(0xf8f8f2), muted: hex(0x8b95c9), accent: hex(0xbd93f9), accent_soft: hex(0x44475a), on_accent: hex(0x282a36), ok: hex(0x50fa7b), warn: hex(0xf1fa8c), err: hex(0xff5555), view_top: hex(0x343746), view_bottom: hex(0x21222c) },
+    ),
+    (
+        "nord",
+        "Nord",
+        Palette { dark: true, panel: hex(0x2e3440), field: hex(0x272c36), widget: hex(0x3b4252), hover: hex(0x434c5e), line: hex(0x4c566a), ink: hex(0xeceff4), muted: hex(0xa3afc2), accent: hex(0x88c0d0), accent_soft: hex(0x434c5e), on_accent: hex(0x2e3440), ok: hex(0xa3be8c), warn: hex(0xebcb8b), err: hex(0xbf616a), view_top: hex(0x3b4252), view_bottom: hex(0x272c36) },
+    ),
+    (
+        "gruvbox",
+        "Gruvbox",
+        Palette { dark: true, panel: hex(0x282828), field: hex(0x1d2021), widget: hex(0x3c3836), hover: hex(0x504945), line: hex(0x504945), ink: hex(0xebdbb2), muted: hex(0xa89984), accent: hex(0xfabd2f), accent_soft: hex(0x504945), on_accent: hex(0x282828), ok: hex(0xb8bb26), warn: hex(0xfe8019), err: hex(0xfb4934), view_top: hex(0x3c3836), view_bottom: hex(0x1d2021) },
+    ),
+    (
+        "catppuccin",
+        "Catppuccin Mocha",
+        Palette { dark: true, panel: hex(0x1e1e2e), field: hex(0x181825), widget: hex(0x313244), hover: hex(0x45475a), line: hex(0x45475a), ink: hex(0xcdd6f4), muted: hex(0xa6adc8), accent: hex(0xcba6f7), accent_soft: hex(0x45475a), on_accent: hex(0x1e1e2e), ok: hex(0xa6e3a1), warn: hex(0xf9e2af), err: hex(0xf38ba8), view_top: hex(0x313244), view_bottom: hex(0x11111b) },
+    ),
+    (
+        "catppuccin-latte",
+        "Catppuccin Latte",
+        Palette { dark: false, panel: hex(0xeff1f5), field: hex(0xe6e9ef), widget: hex(0xdce0e8), hover: hex(0xccd0da), line: hex(0xbcc0cc), ink: hex(0x4c4f69), muted: hex(0x6c6f85), accent: hex(0x8839ef), accent_soft: hex(0xe3d5fb), on_accent: hex(0xffffff), ok: hex(0x40a02b), warn: hex(0xdf8e1d), err: hex(0xd20f39), view_top: hex(0xeff1f5), view_bottom: hex(0xccd0da) },
+    ),
+    (
+        "solarized",
+        "Solarized Dark",
+        Palette { dark: true, panel: hex(0x002b36), field: hex(0x00212b), widget: hex(0x073642), hover: hex(0x0d4452), line: hex(0x2a5561), ink: hex(0xeee8d5), muted: hex(0x93a1a1), accent: hex(0x268bd2), accent_soft: hex(0x073642), on_accent: hex(0xfdf6e3), ok: hex(0x859900), warn: hex(0xb58900), err: hex(0xdc322f), view_top: hex(0x073642), view_bottom: hex(0x00212b) },
+    ),
+    (
+        "solarized-light",
+        "Solarized Light",
+        Palette { dark: false, panel: hex(0xfdf6e3), field: hex(0xeee8d5), widget: hex(0xeee8d5), hover: hex(0xe4ddc8), line: hex(0xd9d2bf), ink: hex(0x586e75), muted: hex(0x93a1a1), accent: hex(0x268bd2), accent_soft: hex(0xdde8ef), on_accent: hex(0xffffff), ok: hex(0x859900), warn: hex(0xb58900), err: hex(0xdc322f), view_top: hex(0xfdf6e3), view_bottom: hex(0xe4ddc8) },
+    ),
+];
+
+static CURRENT: std::sync::RwLock<Palette> = std::sync::RwLock::new(LIGHT);
+
+/// The theme in use.
+pub fn p() -> Palette {
+    *CURRENT.read().unwrap_or_else(|e| e.into_inner())
+}
+
+pub fn accent() -> Color32 {
+    p().accent
+}
+pub fn accent_soft() -> Color32 {
+    p().accent_soft
+}
+pub fn on_accent() -> Color32 {
+    p().on_accent
+}
+pub fn ink() -> Color32 {
+    p().ink
+}
+pub fn muted() -> Color32 {
+    p().muted
+}
+pub fn line() -> Color32 {
+    p().line
+}
+pub fn panel() -> Color32 {
+    p().panel
+}
+pub fn warn() -> Color32 {
+    p().warn
+}
+pub fn err() -> Color32 {
+    p().err
+}
+pub fn ok() -> Color32 {
+    p().ok
+}
+
+/// `light` on the default theme, as it always was; `themed` on the others.
+pub fn or_light(light: Color32, themed: impl Fn(Palette) -> Color32) -> Color32 {
+    let p = p();
+    if p == LIGHT { light } else { themed(p) }
+}
+
+/// A theme by id, or the default for an unknown one.
+pub fn find(id: &str) -> &'static (&'static str, &'static str, Palette) {
+    THEMES.iter().find(|t| t.0 == id).unwrap_or(&THEMES[0])
+}
+
+/// Switches to theme `id`: the visuals, roomier spacing, and the colours the app paints with.
+pub fn apply(ctx: &egui::Context, id: &str) {
+    let &(id, _, pal) = find(id);
+    *CURRENT.write().unwrap_or_else(|e| e.into_inner()) = pal;
+    let dark = pal.dark;
     ctx.set_theme(if dark { egui::Theme::Dark } else { egui::Theme::Light });
     let mut style = (*ctx.global_style()).clone();
     let mut v = if dark { egui::Visuals::dark() } else { egui::Visuals::light() };
-    if !dark {
-        v.panel_fill = PANEL;
-        v.window_fill = PANEL;
-        v.extreme_bg_color = Color32::from_rgb(246, 247, 249);
+    if id == "light" {
+        // the default, as it always looked
+        v.panel_fill = pal.panel;
+        v.window_fill = pal.panel;
+        v.extreme_bg_color = pal.field;
         v.faint_bg_color = Color32::from_rgb(248, 249, 251);
-        v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, LINE);
-        v.widgets.noninteractive.fg_stroke = Stroke::new(1.0, INK);
-        v.widgets.inactive.bg_fill = Color32::from_rgb(242, 243, 246);
-        v.widgets.inactive.weak_bg_fill = Color32::from_rgb(242, 243, 246);
-        v.widgets.hovered.weak_bg_fill = Color32::from_rgb(232, 236, 244);
-        v.widgets.active.weak_bg_fill = ACCENT_SOFT;
+        v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, pal.line);
+        v.widgets.noninteractive.fg_stroke = Stroke::new(1.0, pal.ink);
+        v.widgets.inactive.bg_fill = pal.widget;
+        v.widgets.inactive.weak_bg_fill = pal.widget;
+        v.widgets.hovered.weak_bg_fill = pal.hover;
+        v.widgets.active.weak_bg_fill = pal.accent_soft;
+    } else if id != "dark" {
+        v.panel_fill = pal.panel;
+        v.window_fill = pal.panel;
+        v.extreme_bg_color = pal.field;
+        v.faint_bg_color = pal.field;
+        v.code_bg_color = pal.field;
+        v.window_stroke = Stroke::new(1.0, pal.line);
+        v.widgets.noninteractive.bg_fill = pal.panel;
+        v.widgets.noninteractive.weak_bg_fill = pal.panel;
+        v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, pal.line);
+        v.widgets.noninteractive.fg_stroke = Stroke::new(1.0, pal.ink);
+        for (w, fill) in [(&mut v.widgets.inactive, pal.widget), (&mut v.widgets.hovered, pal.hover), (&mut v.widgets.active, pal.accent_soft), (&mut v.widgets.open, pal.hover)] {
+            w.bg_fill = fill;
+            w.weak_bg_fill = fill;
+            w.fg_stroke = Stroke::new(1.0, pal.ink);
+        }
+        v.widgets.hovered.bg_stroke = Stroke::new(1.0, pal.line);
+        v.warn_fg_color = pal.warn;
+        v.error_fg_color = pal.err;
     }
-    v.selection.bg_fill = ACCENT;
-    v.selection.stroke = Stroke::new(1.0, Color32::WHITE);
-    v.hyperlink_color = ACCENT;
+    v.selection.bg_fill = pal.accent;
+    v.selection.stroke = Stroke::new(1.0, pal.on_accent);
+    v.hyperlink_color = pal.accent;
     for w in [&mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active, &mut v.widgets.open] {
         w.corner_radius = CornerRadius::same(5);
     }
@@ -46,13 +218,13 @@ pub fn apply(ctx: &egui::Context, dark: bool) {
 
 /// A filled accent button: the main action of a panel.
 pub fn primary(ui: &mut Ui, enabled: bool, text: &str) -> Response {
-    let b = egui::Button::new(egui::RichText::new(text).color(Color32::WHITE).strong()).fill(if enabled { ACCENT } else { MUTED });
+    let b = egui::Button::new(egui::RichText::new(text).color(on_accent()).strong()).fill(if enabled { accent() } else { muted() });
     ui.add_enabled(enabled, b)
 }
 
 /// A full-width primary button.
 pub fn primary_wide(ui: &mut Ui, enabled: bool, text: &str) -> Response {
-    let b = egui::Button::new(egui::RichText::new(text).color(Color32::WHITE).strong()).fill(if enabled { ACCENT } else { MUTED }).min_size(vec2(ui.available_width(), 30.0));
+    let b = egui::Button::new(egui::RichText::new(text).color(on_accent()).strong()).fill(if enabled { accent() } else { muted() }).min_size(vec2(ui.available_width(), 30.0));
     ui.add_enabled(enabled, b)
 }
 
@@ -66,7 +238,7 @@ pub fn section(ui: &mut Ui, text: &str) {
     ui.add_space(6.0);
     ui.label(egui::RichText::new(text).strong().size(14.0));
     let r = ui.available_rect_before_wrap();
-    ui.painter().hline(r.x_range(), r.top(), Stroke::new(1.0, LINE));
+    ui.painter().hline(r.x_range(), r.top(), Stroke::new(1.0, line()));
     ui.add_space(4.0);
 }
 
@@ -85,11 +257,11 @@ pub fn card(ui: &mut Ui, icon: Icon, title: &str, sub: &str, selected: bool, ena
     };
     p.rect_filled(tile, 8.0, fill);
     if selected || resp.hovered() && enabled {
-        p.rect_stroke(tile, 8.0, Stroke::new(2.0, ACCENT), StrokeKind::Outside);
+        p.rect_stroke(tile, 8.0, Stroke::new(2.0, accent()), StrokeKind::Outside);
     }
     draw(&p, tile.shrink(18.0), icon, Color32::from_rgb(230, 232, 238));
-    p.text(pos2(rect.center().x, tile.bottom() + 14.0), egui::Align2::CENTER_CENTER, title, egui::FontId::proportional(13.5), if enabled { INK } else { MUTED });
-    p.text(pos2(rect.center().x, tile.bottom() + 32.0), egui::Align2::CENTER_CENTER, sub, egui::FontId::proportional(11.0), MUTED);
+    p.text(pos2(rect.center().x, tile.bottom() + 14.0), egui::Align2::CENTER_CENTER, title, egui::FontId::proportional(13.5), if enabled { ink() } else { muted() });
+    p.text(pos2(rect.center().x, tile.bottom() + 32.0), egui::Align2::CENTER_CENTER, sub, egui::FontId::proportional(11.0), muted());
     resp
 }
 
@@ -98,16 +270,16 @@ pub fn rail_button(ui: &mut Ui, icon: Icon, label: &str, on: bool, enabled: bool
     let (rect, resp) = ui.allocate_exact_size(vec2(52.0, 46.0), if enabled { Sense::click() } else { Sense::hover() });
     let p = ui.painter_at(rect);
     if on {
-        p.rect_filled(rect.shrink(2.0), 6.0, ACCENT_SOFT);
+        p.rect_filled(rect.shrink(2.0), 6.0, accent_soft());
     } else if resp.hovered() && enabled {
-        p.rect_filled(rect.shrink(2.0), 6.0, Color32::from_rgb(238, 240, 244));
+        p.rect_filled(rect.shrink(2.0), 6.0, or_light(Color32::from_rgb(238, 240, 244), |p| p.hover));
     }
     let c = if !enabled {
-        Color32::from_gray(180)
+        or_light(Color32::from_gray(180), |p| p.line)
     } else if on {
-        ACCENT
+        accent()
     } else {
-        INK
+        ink()
     };
     draw(&p, Rect::from_center_size(pos2(rect.center().x, rect.top() + 16.0), Vec2::splat(18.0)), icon, c);
     p.text(pos2(rect.center().x, rect.bottom() - 9.0), egui::Align2::CENTER_CENTER, label, egui::FontId::proportional(10.0), c);
@@ -119,9 +291,9 @@ pub fn icon_button(ui: &mut Ui, icon: Icon, hint: &str) -> Response {
     let (rect, resp) = ui.allocate_exact_size(vec2(24.0, 24.0), Sense::click());
     let p = ui.painter_at(rect);
     if resp.hovered() {
-        p.rect_filled(rect, 4.0, Color32::from_rgb(232, 235, 240));
+        p.rect_filled(rect, 4.0, or_light(Color32::from_rgb(232, 235, 240), |p| p.hover));
     }
-    draw(&p, rect.shrink(5.0), icon, if resp.hovered() { ACCENT } else { MUTED });
+    draw(&p, rect.shrink(5.0), icon, if resp.hovered() { accent() } else { muted() });
     resp.on_hover_text(hint)
 }
 

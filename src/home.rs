@@ -10,8 +10,8 @@ impl App {
             ui.add_space(14.0);
             ui.horizontal(|ui| {
                 let (r, _) = ui.allocate_exact_size(vec2(30.0, 30.0), egui::Sense::hover());
-                ui.painter().rect_filled(r, 7.0, theme::ACCENT);
-                theme::draw(ui.painter(), r.shrink(6.0), Icon::Tools, egui::Color32::WHITE);
+                ui.painter().rect_filled(r, 7.0, theme::accent());
+                theme::draw(ui.painter(), r.shrink(6.0), Icon::Tools, theme::on_accent());
                 ui.label(egui::RichText::new("SlicerCam").size(20.0).strong());
             });
             ui.add_space(18.0);
@@ -57,7 +57,7 @@ impl App {
                 ui.add_space(60.0);
                 ui.vertical_centered(|ui| {
                     let (r, _) = ui.allocate_exact_size(vec2(90.0, 90.0), egui::Sense::hover());
-                    theme::draw(ui.painter(), r, Icon::Setup, theme::MUTED);
+                    theme::draw(ui.painter(), r, Icon::Setup, theme::muted());
                     ui.add_space(8.0);
                     ui.label(egui::RichText::new("No jobs yet").size(16.0));
                     ui.weak("Start a new job, or drop a model file on the window.");
@@ -71,7 +71,7 @@ impl App {
                     let exists = p.exists();
                     let name = p.file_stem().map_or_else(|| p.display().to_string(), |s| s.to_string_lossy().into_owned());
                     let when = std::fs::metadata(p).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).map(ago);
-                    let r = egui::Frame::new().stroke(Stroke::new(1.0, theme::LINE)).corner_radius(8.0).inner_margin(10.0).show(ui, |ui| {
+                    let r = egui::Frame::new().stroke(Stroke::new(1.0, theme::line())).corner_radius(8.0).inner_margin(10.0).show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.horizontal(|ui| {
                             let (ir, _) = ui.allocate_exact_size(vec2(40.0, 40.0), egui::Sense::hover());
@@ -79,7 +79,7 @@ impl App {
                             theme::draw(ui.painter(), ir.shrink(6.0), Icon::Setup, egui::Color32::WHITE);
                             ui.vertical(|ui| {
                                 ui.label(egui::RichText::new(&name).strong());
-                                ui.label(egui::RichText::new(p.display().to_string()).small().color(theme::MUTED));
+                                ui.label(egui::RichText::new(p.display().to_string()).small().color(theme::muted()));
                             });
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 if theme::icon_button(ui, Icon::Trash, "Remove from the list").clicked() {
@@ -87,7 +87,7 @@ impl App {
                                 }
                                 match (exists, when) {
                                     (false, _) => {
-                                        ui.colored_label(theme::ERR, "missing");
+                                        ui.colored_label(theme::err(), "missing");
                                     }
                                     (true, Some(w)) => {
                                         ui.weak(w);
@@ -99,7 +99,7 @@ impl App {
                     });
                     let click = ui.interact(r.response.rect, egui::Id::unique(("recent", i)), egui::Sense::click());
                     if click.hovered() {
-                        ui.painter().rect_stroke(r.response.rect, 8.0, Stroke::new(1.5, theme::ACCENT), egui::StrokeKind::Inside);
+                        ui.painter().rect_stroke(r.response.rect, 8.0, Stroke::new(1.5, theme::accent()), egui::StrokeKind::Inside);
                     }
                     if click.clicked() && exists {
                         open = Some(p.clone());

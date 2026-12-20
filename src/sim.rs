@@ -269,13 +269,13 @@ impl App {
         });
         ui.small("At programmed feeds; acceleration makes it longer.");
         if let Some(i) = self.sim.as_ref().and_then(|m| m.crash) {
-            ui.colored_label(theme::ERR, format!("A rapid move goes through stock at move {i}: check the safe height."));
+            ui.colored_label(theme::err(), format!("A rapid move goes through stock at move {i}: check the safe height."));
         }
         if s.flip_at.is_some() {
-            ui.colored_label(theme::WARN, "Two-sided: the part is turned over front to back half-way.");
+            ui.colored_label(theme::warn(), "Two-sided: the part is turned over front to back half-way.");
         }
         for w in &s.warnings {
-            ui.colored_label(theme::WARN, format!("• {w}"));
+            ui.colored_label(theme::warn(), format!("• {w}"));
         }
         theme::section(ui, "Programs");
         let mut last = usize::MAX;
@@ -294,7 +294,7 @@ impl App {
         let n = s.moves.len();
         let bar = egui::Rect::from_center_size(egui::pos2(rect.center().x, rect.bottom() - 34.0), vec2((rect.width() - 40.0).min(760.0), 44.0));
         let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(bar));
-        egui::Frame::new().fill(theme::PANEL).corner_radius(10.0).stroke(egui::Stroke::new(1.0, theme::LINE)).inner_margin(egui::Margin::symmetric(12, 8)).show(&mut ui, |ui| {
+        egui::Frame::new().fill(theme::panel()).corner_radius(10.0).stroke(egui::Stroke::new(1.0, theme::line())).inner_margin(egui::Margin::symmetric(12, 8)).show(&mut ui, |ui| {
             ui.horizontal(|ui| {
                 let icon = if self.playing { Icon::Pause } else { Icon::Play };
                 if theme::icon_button(ui, icon, if self.playing { "Pause" } else { "Play" }).clicked() {

@@ -17,8 +17,6 @@ pub fn install(rs: &egui_wgpu::RenderState) {
 
 pub struct View {
     pub cam: Camera,
-    /// Light grey workspace (the default) or the dark one.
-    pub dark: bool,
     /// Where it was last drawn, for projecting points onto it.
     pub rect: egui::Rect,
     key: u64,
@@ -28,7 +26,7 @@ pub struct View {
 
 impl Default for View {
     fn default() -> Self {
-        View { cam: Camera::default(), dark: false, rect: egui::Rect::NOTHING, key: 0, slot: Arc::default(), bounds: Bounds { min: Vec3::ZERO, max: Vec3::new(100.0, 100.0, 10.0) } }
+        View { cam: Camera::default(), rect: egui::Rect::NOTHING, key: 0, slot: Arc::default(), bounds: Bounds { min: Vec3::ZERO, max: Vec3::new(100.0, 100.0, 10.0) } }
     }
 }
 
@@ -92,12 +90,8 @@ impl View {
         }
 
         let painter = ui.painter_at(rect);
-        let grey = |v| egui::Color32::from_rgb(v, v + 1, v + 4);
-        if self.dark {
-            solidcraft_viewport_egui::paint_background(&painter, rect, grey(52), None, grey(24));
-        } else {
-            solidcraft_viewport_egui::paint_background(&painter, rect, grey(242), None, grey(222));
-        }
+        let pal = crate::theme::p();
+        solidcraft_viewport_egui::paint_background(&painter, rect, pal.view_top, None, pal.view_bottom);
         let radius = self.radius();
         let ppp = ui.ctx().pixels_per_point();
         let (back, eye) = (self.cam.back(), self.cam.eye());

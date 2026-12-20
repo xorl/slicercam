@@ -3,7 +3,7 @@
 
 use crate::library;
 use crate::theme::{self, Icon};
-use crate::{App, Holder, LogMode, Rail, Side, Tab, Xf, bbox, io, num, vises_file};
+use crate::{App, Holder, JawRole, LogMode, Rail, Side, Tab, Xf, bbox, io, num, vises_file};
 use egui::{Color32, Pos2, Rect, Stroke, Vec2, pos2, vec2};
 use solidcraft_viewport::StandardView;
 
@@ -59,17 +59,33 @@ impl App {
                     ui.close();
                 }
                 ui.separator();
-                if ui.checkbox(&mut self.settings.dark, "Dark mode").changed() {
-                    theme::apply(ui.ctx(), self.settings.dark);
-                    (self.view.dark, self.dirty) = (self.settings.dark, true);
-                    self.save_settings();
-                }
+                ui.menu_button("Theme", |ui| {
+                    for &(id, name, pal) in theme::THEMES {
+                        let picked = ui
+                            .horizontal(|ui| {
+                                // a swatch of the theme: its panel with the accent on it
+                                let (r, _) = ui.allocate_exact_size(egui::vec2(22.0, 14.0), egui::Sense::hover());
+                                ui.painter().rect_filled(r, 3.0, pal.panel);
+                                ui.painter().rect_stroke(r, 3.0, Stroke::new(1.0, pal.line), egui::StrokeKind::Inside);
+                                ui.painter().rect_filled(egui::Rect::from_min_size(r.min + egui::vec2(12.0, 4.0), egui::vec2(6.0, 6.0)), 1.0, pal.accent);
+                                ui.selectable_label(self.settings.theme == id, name).clicked()
+                            })
+                            .inner;
+                        if picked {
+                            self.settings.theme = id.into();
+                            theme::apply(ui.ctx(), id);
+                            self.dirty = true; // the 3D view's colours
+                            self.save_settings();
+                            ui.close();
+                        }
+                    }
+                });
             });
             ui.add_space(8.0);
             for (tab, name) in [(Tab::Cam, "CAM"), (Tab::Device, "Device")] {
                 let on = self.tab == tab;
-                let text = egui::RichText::new(name).strong().color(if on { Color32::WHITE } else { theme::INK });
-                let b = egui::Button::new(text).fill(if on { theme::ACCENT } else { Color32::TRANSPARENT }).min_size(vec2(90.0, 26.0));
+                let text = egui::RichText::new(name).strong().color(if on { theme::on_accent() } else { theme::ink() });
+                let b = egui::Button::new(text).fill(if on { theme::accent() } else { Color32::TRANSPARENT }).min_size(vec2(90.0, 26.0));
                 if ui.add(b).clicked() {
                     self.tab = tab;
                     self.dirty = true;
@@ -77,12 +93,12 @@ impl App {
             }
             ui.add_space(12.0);
             let title = self.project_path.as_ref().and_then(|p| p.file_stem()).or_else(|| self.model_path.as_ref().and_then(|p| p.file_stem())).map_or("Untitled job".to_string(), |s| s.to_string_lossy().into_owned());
-            ui.label(egui::RichText::new(title).color(theme::MUTED));
+            ui.label(egui::RichText::new(title).color(theme::muted()));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let errors = self.log.iter().filter(|l| l.1 == crate::Level::Error).count();
                 let r = theme::icon_button(ui, Icon::Log, if errors > 0 { "Log (has errors)" } else { "Log" });
                 if errors > 0 {
-                    ui.painter().circle_filled(r.rect.right_top() + vec2(-3.0, 3.0), 4.0, theme::ERR);
+                    ui.painter().circle_filled(r.rect.right_top() + vec2(-3.0, 3.0), 4.0, theme::err());
                 }
                 if r.clicked() {
                     self.log_mode = if self.log_mode == LogMode::Hidden { LogMode::Docked } else { LogMode::Hidden };
@@ -103,11 +119,11 @@ impl App {
                 let (dot, state) = match &self.link {
                     Some(l) => {
                         let st = l.machine.lock().map(|m| m.state().to_string()).unwrap_or_default();
-                        (theme::OK, if st.is_empty() { "connected".into() } else { st })
+                        (theme::ok(), if st.is_empty() { "connected".into() } else { st })
                     }
-                    None => (theme::MUTED, "not connected".to_string()),
+                    None => (theme::muted(), "not connected".to_string()),
                 };
-                ui.label(egui::RichText::new(state).small().color(theme::MUTED));
+                ui.label(egui::RichText::new(state).small().color(theme::muted()));
                 let (r, _) = ui.allocate_exact_size(vec2(10.0, 10.0), egui::Sense::hover());
                 ui.painter().circle_filled(r.center(), 4.0, dot);
             });
@@ -132,7 +148,7 @@ impl App {
                 let (_, _, min) = crate::cam::stats(&s.moves, &s.passes, self.machine().rapid_rate);
                 ui.small(format!("Estimated {}h {:02}m", (min / 60.0) as u32, (min % 60.0).ceil() as u32));
                 if self.stale {
-                    ui.colored_label(theme::WARN, egui::RichText::new("changed since calculated").small());
+                    ui.colored_label(theme::warn(), egui::RichText::new("changed since calculated").small());
                 }
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -190,7 +206,7 @@ impl App {
         let area = Rect::from_min_size(view.min + vec2(10.0, 10.0), vec2(250.0, view.height() - 20.0));
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(area));
         let mut close = false;
-        egui::Frame::new().fill(theme::PANEL).corner_radius(10.0).stroke(Stroke::new(1.0, theme::LINE)).inner_margin(12.0).shadow(egui::Shadow { offset: [0, 2], blur: 10, spread: 0, color: Color32::from_black_alpha(30) }).show(&mut child, |ui| {
+        egui::Frame::new().fill(theme::panel()).corner_radius(10.0).stroke(Stroke::new(1.0, theme::line())).inner_margin(12.0).shadow(egui::Shadow { offset: [0, 2], blur: 10, spread: 0, color: Color32::from_black_alpha(30) }).show(&mut child, |ui| {
             ui.set_width(226.0);
             ui.horizontal(|ui| {
                 ui.strong(format!("{tool:?}"));
@@ -339,7 +355,7 @@ impl App {
             return;
         };
         ui.horizontal(|ui| {
-            theme::draw(ui.painter(), Rect::from_min_size(ui.cursor().min, vec2(16.0, 16.0)), Icon::Model3d, theme::ACCENT);
+            theme::draw(ui.painter(), Rect::from_min_size(ui.cursor().min, vec2(16.0, 16.0)), Icon::Model3d, theme::accent());
             ui.add_space(20.0);
             ui.strong(&m.name);
         });
@@ -352,7 +368,7 @@ impl App {
         if let Some(d) = &mut m.dxf {
             ui.separator();
             if !d.units_stated {
-                ui.colored_label(theme::WARN, "The DXF states no units: read as mm.");
+                ui.colored_label(theme::warn(), "The DXF states no units: read as mm.");
             }
             let mut again = num(ui, "Cut depth", &mut d.depth, 0.1..=200.0, " mm");
             again |= ui.checkbox(&mut d.pockets, "Outlines are pockets (cut inside them)").changed();
@@ -406,8 +422,18 @@ impl App {
             {
                 self.toggle_jaw(side);
             } else if !self.previewing
+                && let Some(role) = self.assigning
                 && let Some(h) = &mut self.holder
-                && let Some((p, n, t)) = h.pick(self.stock.size, ray)
+                && let Some((_, _, _, b)) = h.pick(self.stock.size, ray)
+            {
+                // giving parts their roles: one click each, the stock in the way or not
+                if let Some(r) = h.roles.get_mut(b) {
+                    *r = if *r == role { JawRole::Base } else { role };
+                }
+                (self.sliced, self.dirty) = (None, true);
+            } else if !self.previewing
+                && let Some(h) = &mut self.holder
+                && let Some((p, n, t, _)) = h.pick(self.stock.size, ray)
                 // a click on the stock or part, in front of the vise, is not meant for the vise
                 && self.stock.entry(ray).is_none_or(|s| t < s)
             {
@@ -429,7 +455,7 @@ impl App {
         if self.model.is_none() {
             let r = Rect::from_center_size(rect.center(), vec2(360.0, 150.0));
             let mut child = ui.new_child(egui::UiBuilder::new().max_rect(r));
-            egui::Frame::new().fill(theme::PANEL).corner_radius(12.0).stroke(Stroke::new(1.0, theme::LINE)).inner_margin(18.0).show(&mut child, |ui| {
+            egui::Frame::new().fill(theme::panel()).corner_radius(12.0).stroke(Stroke::new(1.0, theme::line())).inner_margin(18.0).show(&mut child, |ui| {
                 ui.vertical_centered(|ui| {
                     ui.label(egui::RichText::new("Drop a model here").size(18.0).strong());
                     ui.weak("STL, STEP, IGES, OBJ, 3MF, glTF or DXF");
@@ -451,7 +477,7 @@ impl App {
         }
         let hovering = ui.ctx().input(|i| !i.raw.hovered_files.is_empty());
         if hovering {
-            ui.painter().rect_stroke(rect.shrink(6.0), 12.0, Stroke::new(3.0, theme::ACCENT), egui::StrokeKind::Inside);
+            ui.painter().rect_stroke(rect.shrink(6.0), 12.0, Stroke::new(3.0, theme::accent()), egui::StrokeKind::Inside);
         }
     }
 
@@ -508,7 +534,7 @@ impl App {
             }
         }
         ui.painter().circle_filled(o, 5.0, Color32::WHITE);
-        ui.painter().circle_stroke(o, 5.0, Stroke::new(1.5, theme::INK));
+        ui.painter().circle_stroke(o, 5.0, Stroke::new(1.5, theme::ink()));
     }
 
     /// A small cube in the corner that shows which way the view looks; click a face to look at it.
@@ -551,11 +577,11 @@ impl App {
             let corner = |s: f64, t: f64| to2(n[0] + a[0] * s + b[0] * t, n[1] + a[1] * s + b[1] * t, n[2] + a[2] * s + b[2] * t);
             let quad: Vec<Pos2> = vec![corner(-1.0, -1.0), corner(1.0, -1.0), corner(1.0, 1.0), corner(-1.0, 1.0)];
             let hover = pointer.is_some_and(|q| inside(&quad, q));
-            let fill = if hover { theme::ACCENT_SOFT } else { Color32::from_rgb(250, 250, 252) };
-            p.add(egui::Shape::convex_polygon(quad.clone(), fill, Stroke::new(1.0, Color32::from_rgb(170, 174, 182))));
+            let fill = if hover { theme::accent_soft() } else { theme::or_light(Color32::from_rgb(250, 250, 252), |p| p.panel) };
+            p.add(egui::Shape::convex_polygon(quad.clone(), fill, Stroke::new(1.0, theme::or_light(Color32::from_rgb(170, 174, 182), |p| p.line))));
             if f > 0.35 {
                 let mid = quad.iter().fold(vec2(0.0, 0.0), |acc, q| acc + q.to_vec2()) / 4.0;
-                p.text(mid.to_pos2(), egui::Align2::CENTER_CENTER, label, egui::FontId::proportional(10.0), if hover { theme::ACCENT } else { theme::INK });
+                p.text(mid.to_pos2(), egui::Align2::CENTER_CENTER, label, egui::FontId::proportional(10.0), if hover { theme::accent() } else { theme::ink() });
             }
             if press.is_some_and(|q| inside(&quad, q)) {
                 clicked = Some(v);
@@ -563,7 +589,7 @@ impl App {
         }
         let home = Rect::from_center_size(centre + vec2(-size * 0.9, size * 0.75), vec2(22.0, 22.0));
         let hr = ui.interact(home, egui::Id::unique("iso view"), egui::Sense::click());
-        theme::draw(ui.painter(), home.shrink(4.0), Icon::Home, if hr.hovered() { theme::ACCENT } else { theme::MUTED });
+        theme::draw(ui.painter(), home.shrink(4.0), Icon::Home, if hr.hovered() { theme::accent() } else { theme::muted() });
         if hr.on_hover_text("Isometric view").clicked() {
             clicked = Some(StandardView::Iso);
         }
@@ -599,7 +625,7 @@ impl App {
             }
             let label = if self.sliced.is_none() { "Calculate" } else { "Recalculate" };
             let b = if self.stale || self.sliced.is_none() {
-                egui::Button::new(egui::RichText::new(label).color(Color32::WHITE).strong()).fill(if can { theme::ACCENT } else { theme::MUTED })
+                egui::Button::new(egui::RichText::new(label).color(theme::on_accent()).strong()).fill(if can { theme::accent() } else { theme::muted() })
             } else {
                 egui::Button::new(label)
             };
@@ -617,7 +643,7 @@ impl App {
                     (self.previewing, self.dirty, self.editing) = (true, true, None);
                 }
             }
-            let ex = egui::Button::new(egui::RichText::new("Export").color(Color32::WHITE).strong()).fill(if have { theme::INK } else { theme::MUTED });
+            let ex = egui::Button::new(egui::RichText::new("Export").color(theme::or_light(Color32::WHITE, |p| p.panel)).strong()).fill(if have { theme::ink() } else { theme::muted() });
             if ui.add_enabled(have, ex.min_size(vec2(half, 30.0))).clicked() {
                 self.export.open = true;
             }
@@ -627,7 +653,7 @@ impl App {
     /// Machine, material, stock and what holds it.
     fn setup_ui(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            theme::draw(ui.painter(), Rect::from_min_size(ui.cursor().min + vec2(0.0, 2.0), vec2(18.0, 18.0)), Icon::Setup, theme::ACCENT);
+            theme::draw(ui.painter(), Rect::from_min_size(ui.cursor().min + vec2(0.0, 2.0), vec2(18.0, 18.0)), Icon::Setup, theme::accent());
             ui.add_space(24.0);
             ui.heading("Setup");
         });
@@ -644,7 +670,7 @@ impl App {
                     let shown = if self.material.trim().is_empty() { "Choose…".to_string() } else { self.material.clone() };
                     egui::ComboBox::from_id_salt("grade").selected_text(shown).width(150.0).show_ui(ui, |ui| {
                         for f in &self.materials {
-                            ui.label(egui::RichText::new(&f.name).small().color(theme::MUTED));
+                            ui.label(egui::RichText::new(&f.name).small().color(theme::muted()));
                             for g in &f.grades {
                                 let c = Color32::from_rgb(g.color[0], g.color[1], g.color[2]);
                                 ui.horizontal(|ui| {
@@ -659,7 +685,7 @@ impl App {
                         }
                         let others: Vec<String> = self.kit().materials().into_iter().filter(|m| library::find(&self.materials, m).is_none()).collect();
                         if !others.is_empty() {
-                            ui.label(egui::RichText::new("In your tools' cutting data").small().color(theme::MUTED));
+                            ui.label(egui::RichText::new("In your tools' cutting data").small().color(theme::muted()));
                             for m in others {
                                 if ui.selectable_label(self.material == m, &m).clicked() {
                                     self.material = m;
@@ -676,7 +702,7 @@ impl App {
             let kit = self.kit();
             let covered = kit.tools.iter().flat_map(|t| &t.cutting).any(|c| c.material == crate::tools::ANY || crate::tools::same_material(&c.material, &self.material));
             if !self.material.trim().is_empty() && !kit.tools.is_empty() && !covered {
-                ui.colored_label(theme::WARN, "No tool has cutting data for this material: operations need every number set.");
+                ui.colored_label(theme::warn(), "No tool has cutting data for this material: operations need every number set.");
             }
             // presets of the grade
             let presets = library::find(&self.materials, &self.material).map(|(_, g)| g.presets.clone()).unwrap_or_default();
@@ -722,7 +748,7 @@ impl App {
             if let Some(m) = &self.model
                 && self.stock.part_at[2] + m.size()[2] > self.stock.size[2] + 1e-9
             {
-                ui.colored_label(theme::WARN, "The part runs below the stock: cutting stops at the stock bottom.");
+                ui.colored_label(theme::warn(), "The part runs below the stock: cutting stops at the stock bottom.");
             }
             ui.small("Work zero: X/Y at the stock's front-left corner, Z at its top.");
         });
@@ -816,6 +842,65 @@ impl App {
             for (k, axis) in AXES.iter().enumerate() {
                 changed |= num(ui, &format!("Stock corner {axis} in vise"), &mut h.seat[k], -2000.0..=2000.0, " mm");
             }
+
+            // the file's parts: which is the fixed jaw, which move in to clamp
+            ui.add_space(6.0);
+            ui.strong(format!("Parts of the vise ({})", h.bodies.len()));
+            if h.bodies.len() < 2 {
+                ui.small("This file is one solid. To set a fixed and a moving jaw, open a STEP file that keeps them as separate parts.");
+            } else {
+                ui.small("Set the fixed jaw, and the moving jaw with whatever slides with it (its screw). Moving parts close on the stock.");
+                let mut assigning = self.assigning;
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Click parts in the view to make them:");
+                    for (role, label) in [(JawRole::Fixed, "Fixed jaw"), (JawRole::Moving, "Moving")] {
+                        if ui.add(egui::Button::new(label).selected(assigning == Some(role))).clicked() {
+                            assigning = if assigning == Some(role) { None } else { Some(role) };
+                        }
+                    }
+                });
+                if assigning.is_some() {
+                    ui.small("Click a part again to set it back to base. Click the button again when done.");
+                }
+                self.assigning = assigning;
+                let mut hl = None;
+                egui::ScrollArea::vertical().id_salt("vise parts").max_height(180.0).show(ui, |ui| {
+                    egui::Grid::new("vise parts grid").num_columns(2).striped(true).show(ui, |ui| {
+                        for (b, (name, _)) in h.bodies.iter().enumerate() {
+                            let row = ui.label(name);
+                            let pick = ui.horizontal(|ui| {
+                                let mut r = ui.selectable_value(&mut h.roles[b], JawRole::Base, "Base");
+                                r |= ui.selectable_value(&mut h.roles[b], JawRole::Fixed, "Fixed jaw");
+                                r |= ui.selectable_value(&mut h.roles[b], JawRole::Moving, "Moving");
+                                if r.clicked() {
+                                    changed = true;
+                                }
+                                r
+                            });
+                            if row.hovered() || pick.response.hovered() || pick.inner.hovered() {
+                                hl = Some(b);
+                            }
+                            ui.end_row();
+                        }
+                    });
+                });
+                if hl != self.vise_hl {
+                    (self.vise_hl, self.dirty) = (hl, true);
+                }
+                let (fixed, moving) = (h.roles.contains(&JawRole::Fixed), h.roles.contains(&JawRole::Moving));
+                if moving {
+                    ui.horizontal(|ui| {
+                        if ui.add_enabled(fixed, egui::Button::new("Push stock to the fixed jaw")).clicked() && h.against_fixed(size) {
+                            changed = true;
+                        }
+                        if let Some((k, _)) = h.clamp_dir(size) {
+                            ui.weak(format!("clamps along {}", AXES[k]));
+                        }
+                    });
+                }
+            }
+        } else {
+            self.assigning = None;
         }
         changed
     }

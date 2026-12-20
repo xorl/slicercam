@@ -368,7 +368,7 @@ impl App {
         ] {
             let on = self.dev.page == page;
             let r = ui.add(egui::Button::selectable(on, format!("      {label}")).min_size(vec2(ui.available_width(), 30.0)));
-            theme::draw(ui.painter(), egui::Rect::from_center_size(r.rect.left_center() + vec2(16.0, 0.0), vec2(15.0, 15.0)), icon, if on { Color32::WHITE } else { theme::MUTED });
+            theme::draw(ui.painter(), egui::Rect::from_center_size(r.rect.left_center() + vec2(16.0, 0.0), vec2(15.0, 15.0)), icon, if on { theme::on_accent() } else { theme::muted() });
             if r.clicked() {
                 self.dev.page = page;
             }
@@ -389,7 +389,7 @@ impl App {
                 if !g.connected {
                     match &g.error {
                         Some(e) => {
-                            ui.colored_label(theme::ERR, e);
+                            ui.colored_label(theme::err(), e);
                         }
                         None => {
                             ui.label("Connecting to gSender…");
@@ -399,7 +399,7 @@ impl App {
                     ui.label(format!("gSender has the machine on {port}"));
                     ui.label(format!("Job: {}   Machine: {}", g.workflow, if g.active.is_empty() { "?" } else { &g.active }));
                 } else {
-                    ui.colored_label(theme::WARN, "gSender is up but has no machine connected: connect it in gSender");
+                    ui.colored_label(theme::warn(), "gSender is up but has no machine connected: connect it in gSender");
                 }
                 if ui.button(if g.connected { "Disconnect" } else { "Retry" }).clicked() {
                     self.gwatch = (!g.connected).then(|| sender::GWatch::start(m.host.trim()));
@@ -441,11 +441,11 @@ impl App {
         ui.add_space(6.0);
         ui.horizontal(|ui| {
             let colour = match st.state.split(':').next().unwrap_or("") {
-                "Idle" => theme::OK,
-                "Run" | "Jog" | "Home" => theme::ACCENT,
-                "Hold" | "Door" | "Check" => theme::WARN,
-                "Alarm" => theme::ERR,
-                _ => theme::MUTED,
+                "Idle" => theme::ok(),
+                "Run" | "Jog" | "Home" => theme::accent(),
+                "Hold" | "Door" | "Check" => theme::warn(),
+                "Alarm" => theme::err(),
+                _ => theme::muted(),
             };
             let (r, _) = ui.allocate_exact_size(vec2(12.0, 12.0), egui::Sense::hover());
             ui.painter().circle_filled(r.center(), 6.0, colour);
@@ -457,10 +457,10 @@ impl App {
             }
         });
         if st.state.starts_with("Alarm") {
-            ui.colored_label(theme::ERR, "In alarm: home the machine, or unlock it if you know where it is.");
+            ui.colored_label(theme::err(), "In alarm: home the machine, or unlock it if you know where it is.");
         }
         // readout
-        egui::Frame::new().fill(Color32::from_rgb(246, 247, 249)).corner_radius(8.0).inner_margin(8.0).show(ui, |ui| {
+        egui::Frame::new().fill(theme::or_light(Color32::from_rgb(246, 247, 249), |p| p.field)).corner_radius(8.0).inner_margin(8.0).show(ui, |ui| {
             egui::Grid::new("dro").num_columns(4).spacing(vec2(14.0, 2.0)).show(ui, |ui| {
                 ui.label("");
                 for (k, a) in ["X", "Y", "Z"].iter().enumerate() {
@@ -646,13 +646,12 @@ impl App {
                 scene.meshes.push(SceneMesh::solid(Arc::new(crate::sim::tool_mesh(p, 3.175, 40.0)), Rgb(60, 90, 200)));
             }
             let bounds = Bounds { min: view::v([0.0, 0.0, -sz]), max: view::v([sx, sy, 20.0]) };
-            self.dev.view.dark = self.view.dark;
             self.dev.view.set_scene(&scene, bounds, std::mem::take(&mut self.dev.fit));
         }
         let rect = ui.available_rect_before_wrap();
         self.dev.view.ui(ui);
         if self.sliced.is_none() {
-            ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, "Calculate a job on the CAM tab to see it here", egui::FontId::proportional(14.0), theme::MUTED);
+            ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, "Calculate a job on the CAM tab to see it here", egui::FontId::proportional(14.0), theme::muted());
         }
         // camera inset
         if let Some(t) = self.dev.stream.as_ref().and_then(|s| s.texture.as_ref())
@@ -664,8 +663,8 @@ impl App {
         }
         let toggle = egui::Rect::from_min_size(egui::pos2(rect.right() - 40.0, rect.top() + 10.0), vec2(28.0, 28.0));
         let r = ui.interact(toggle, egui::Id::unique("inset toggle"), egui::Sense::click());
-        ui.painter().rect_filled(toggle, 6.0, if r.hovered() { theme::ACCENT_SOFT } else { theme::PANEL });
-        theme::draw(ui.painter(), toggle.shrink(6.0), Icon::Camera, if self.dev.inset { theme::ACCENT } else { theme::MUTED });
+        ui.painter().rect_filled(toggle, 6.0, if r.hovered() { theme::accent_soft() } else { theme::panel() });
+        theme::draw(ui.painter(), toggle.shrink(6.0), Icon::Camera, if self.dev.inset { theme::accent() } else { theme::muted() });
         if r.on_hover_text("Show the camera").clicked() {
             self.dev.inset = !self.dev.inset;
             if self.dev.stream.is_none() && self.dev.inset {
@@ -702,9 +701,9 @@ impl App {
                 let (tool, g) = &s.split[self.next_program];
                 let n = self.next_program + 1;
                 if s.flip_at == Some(self.next_program) {
-                    ui.colored_label(theme::WARN, format!("Turn the part over front to back, zero X/Y on the front-left corner and Z on top; put in {tool}."));
+                    ui.colored_label(theme::warn(), format!("Turn the part over front to back, zero X/Y on the front-left corner and Z on top; put in {tool}."));
                 } else if n > 1 {
-                    ui.colored_label(theme::WARN, format!("Tool change: put in {tool}, then zero Z."));
+                    ui.colored_label(theme::warn(), format!("Tool change: put in {tool}, then zero Z."));
                 } else {
                     ui.label(format!("Ready: program 1 of {}, {tool}", s.split.len()));
                 }
@@ -746,21 +745,21 @@ impl App {
                 let on = i == self.dev.step;
                 let done = i < self.dev.step;
                 let (r, resp) = ui.allocate_exact_size(vec2(26.0, 26.0), egui::Sense::click());
-                ui.painter().circle_filled(r.center(), 12.0, if on || done { theme::ACCENT } else { theme::LINE });
+                ui.painter().circle_filled(r.center(), 12.0, if on || done { theme::accent() } else { theme::line() });
                 if done {
                     // drawn: the bundled font has no tick mark
                     let c = r.center();
-                    ui.painter().line(vec![c + vec2(-5.0, 0.0), c + vec2(-1.5, 4.0), c + vec2(5.5, -4.0)], egui::Stroke::new(2.0, Color32::WHITE));
+                    ui.painter().line(vec![c + vec2(-5.0, 0.0), c + vec2(-1.5, 4.0), c + vec2(5.5, -4.0)], egui::Stroke::new(2.0, theme::on_accent()));
                 } else {
-                    ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, format!("{}", i + 1), egui::FontId::proportional(12.0), if on { Color32::WHITE } else { theme::MUTED });
+                    ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, format!("{}", i + 1), egui::FontId::proportional(12.0), if on { theme::on_accent() } else { theme::muted() });
                 }
                 if resp.clicked() {
                     self.dev.step = i;
                 }
-                ui.label(egui::RichText::new(*s).strong().color(if on { theme::INK } else { theme::MUTED }));
+                ui.label(egui::RichText::new(*s).strong().color(if on { theme::ink() } else { theme::muted() }));
                 if i + 1 < STEPS.len() {
                     let (r, _) = ui.allocate_exact_size(vec2(40.0, 2.0), egui::Sense::hover());
-                    ui.painter().hline(r.x_range(), r.center().y, Stroke::new(2.0, theme::LINE));
+                    ui.painter().hline(r.x_range(), r.center().y, Stroke::new(2.0, theme::line()));
                 }
             }
         });
@@ -860,7 +859,7 @@ impl App {
             ui.weak(format!("From {}", camera::masked(&s.url)));
         }
         if let Some(e) = &self.dev.stream_err {
-            ui.colored_label(theme::ERR, e);
+            ui.colored_label(theme::err(), e);
         }
         ui.horizontal(|ui| {
             if self.dev.stream.is_some() {
@@ -967,7 +966,7 @@ impl App {
             for (c, name) in [('X', "X limit"), ('Y', "Y limit"), ('Z', "Z limit"), ('P', "Probe"), ('D', "Door"), ('H', "Hold"), ('R', "Reset"), ('S', "Start")] {
                 let on = st.pins.contains(c);
                 let (r, _) = ui.allocate_exact_size(vec2(12.0, 12.0), egui::Sense::hover());
-                ui.painter().circle_filled(r.center(), 5.5, if on { theme::WARN } else { theme::LINE });
+                ui.painter().circle_filled(r.center(), 5.5, if on { theme::warn() } else { theme::line() });
                 ui.label(name);
                 ui.add_space(8.0);
             }
@@ -990,9 +989,9 @@ impl App {
             any = true;
             let code = l.split(':').nth(1).unwrap_or("").split_whitespace().next().unwrap_or("");
             if l.starts_with("ALARM") {
-                ui.colored_label(theme::ERR, format!("{l}: {}", alarm_text(code)));
+                ui.colored_label(theme::err(), format!("{l}: {}", alarm_text(code)));
             } else {
-                ui.colored_label(theme::WARN, l);
+                ui.colored_label(theme::warn(), l);
             }
         }
         if !any {

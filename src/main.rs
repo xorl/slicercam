@@ -262,12 +262,12 @@ fn classify(bodies: Vec<io::Body>) -> Option<(Vec<io::Body>, FileSetup)> {
             parts.push(b.name.clone());
             part.push(b);
         } else {
-            fixtures.extend(b.tris);
-            held.push(b.name);
+            held.push(b.name.clone());
+            fixtures.push(b);
         }
     }
     let roles = format!("stock: body {}; part: {}; holding: {}", s + 1, parts.join(", "), if held.is_empty() { "none".into() } else { held.join(", ") });
-    Some((part, FileSetup { stock, holder: Holder { name: String::new(), path: Default::default(), tris: fixtures, seat: stock.0 }, roles }))
+    Some((part, FileSetup { stock, holder: Holder::from_bodies(String::new(), Default::default(), fixtures, stock.0), roles }))
 }
 
 pub struct Dxf {
@@ -453,6 +453,9 @@ struct Project {
     stock: Stock,
     /// The vise file and the stock's corner in it.
     vise: Option<(std::path::PathBuf, [f64; 3])>,
+    /// Which parts of the vise are the fixed and moving jaws, in the file's body order.
+    #[serde(default)]
+    vise_roles: Vec<JawRole>,
     machine: String,
     material: String,
     ops: Vec<Op>,
@@ -468,19 +471,48 @@ fn vises_file() -> std::path::PathBuf {
     tools::dir().with_file_name("vises.json")
 }
 
+/// What a part of a vise model does.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum JawRole {
+    /// Stays put: the base, the body, bolts and stops.
+    #[default]
+    Base,
+    /// The jaw the stock is pushed against.
+    Fixed,
+    /// Slides in to clamp the stock: the moving jaw and whatever travels with it (its screw).
+    Moving,
+}
+
 /// A vise or fixture model, and where the stock sits in it.
 #[derive(Clone)]
 pub struct Holder {
     pub name: String,
     /// The file it came from, for saving in a project.
     pub path: std::path::PathBuf,
-    /// In the model's own frame.
+    /// Every part, in the model's own frame, as the file draws them (moving jaws where drawn).
     pub tris: Vec<Tri>,
+    /// Each part of the file: its name and its triangles in `tris`.
+    pub bodies: Vec<(String, std::ops::Range<usize>)>,
+    /// Each part's role, in `bodies` order.
+    pub roles: Vec<JawRole>,
     /// The stock's front-left-bottom corner, in the model's frame.
     pub seat: [f64; 3],
 }
 
 impl Holder {
+    /// One part per file body, all of them base until the user says which are jaws.
+    pub fn from_bodies(name: String, path: std::path::PathBuf, bodies: Vec<io::Body>, seat: [f64; 3]) -> Holder {
+        let (mut tris, mut parts) = (Vec::new(), Vec::new());
+        for (i, b) in bodies.into_iter().enumerate() {
+            let start = tris.len();
+            tris.extend(b.tris);
+            let name = if b.name.trim().is_empty() || b.name == "body" { format!("Part {}", i + 1) } else { b.name };
+            parts.push((name, start..tris.len()));
+        }
+        let roles = vec![JawRole::Base; parts.len()];
+        Holder { name, path, tris, bodies: parts, roles, seat }
+    }
+
     /// Any model file as a vise: the holding bodies of a whole-setup file seated as it has
     /// them, else every body, the stock centred over it and set down.
     pub fn open(path: &Path, size: [f64; 3]) -> Result<Holder, String> {
@@ -489,44 +521,114 @@ impl Holder {
         if let Some((_, s)) = classify(bodies.clone()) {
             return Ok(Holder { name, path: path.into(), ..s.holder });
         }
-        let tris: Vec<Tri> = bodies.into_iter().flat_map(|b| b.tris).collect();
-        let (lo, hi) = bbox(&tris);
-        let mut h = Holder { name, path: path.into(), tris, seat: [(lo[0] + hi[0] - size[0]) / 2.0, (lo[1] + hi[1] - size[1]) / 2.0, hi[2]] };
+        let (lo, hi) = bbox(&bodies.iter().flat_map(|b| b.tris.iter().copied()).collect::<Vec<_>>());
+        let mut h = Holder::from_bodies(name, path.into(), bodies, [(lo[0] + hi[0] - size[0]) / 2.0, (lo[1] + hi[1] - size[1]) / 2.0, hi[2]]);
         h.drop(size);
         Ok(h)
+    }
+
+    /// The part a triangle belongs to.
+    pub fn body_of(&self, tri: usize) -> Option<usize> {
+        self.bodies.iter().position(|(_, r)| r.contains(&tri))
+    }
+
+    fn role_of(&self, tri: usize) -> JawRole {
+        self.body_of(tri).and_then(|b| self.roles.get(b).copied()).unwrap_or_default()
+    }
+
+    /// The corners of the parts with role `role`.
+    fn points(&self, role: JawRole) -> impl Iterator<Item = [f64; 3]> + '_ {
+        self.tris.iter().enumerate().filter(move |&(i, _)| self.role_of(i) == role).flat_map(|(_, t)| t.iter().copied())
+    }
+
+    /// The axis (0 X, 1 Y) the moving jaw slides along, and the side of the stock it is on
+    /// (+1 or -1): from the fixed jaw towards the moving one, or from the stock without a fixed jaw.
+    pub fn clamp_dir(&self, size: [f64; 3]) -> Option<(usize, f64)> {
+        let centre = |role| {
+            let (mut sum, mut n) = ([0.0; 3], 0.0);
+            for p in self.points(role) {
+                (sum[0], sum[1], n) = (sum[0] + p[0], sum[1] + p[1], n + 1.0);
+            }
+            (n > 0.0).then(|| [sum[0] / n, sum[1] / n])
+        };
+        let m = centre(JawRole::Moving)?;
+        let from = centre(JawRole::Fixed).unwrap_or([self.seat[0] + size[0] / 2.0, self.seat[1] + size[1] / 2.0]);
+        let d = [m[0] - from[0], m[1] - from[1]];
+        let k = if d[0].abs() >= d[1].abs() { 0 } else { 1 };
+        Some((k, if d[k] >= 0.0 { 1.0 } else { -1.0 }))
+    }
+
+    /// Where a role's face towards the stock is, along the clamping axis: of its corners above
+    /// the stock's floor, the one nearest the stock.
+    fn face(&self, role: JawRole, k: usize, nearest_low: bool) -> Option<f64> {
+        let floor = self.seat[2] + 0.01;
+        let it = self.points(role).filter(|p| p[2] > floor).map(|p| p[k]);
+        if nearest_low { it.reduce(f64::min) } else { it.reduce(f64::max) }
+    }
+
+    /// How far the moving parts slide from where the file draws them to close on the stock.
+    pub fn clamp_shift(&self, size: [f64; 3]) -> [f64; 3] {
+        let mut shift = [0.0; 3];
+        if let Some((k, s)) = self.clamp_dir(size)
+            && let Some(face) = self.face(JawRole::Moving, k, s > 0.0)
+        {
+            shift[k] = if s > 0.0 { self.seat[k] + size[k] - face } else { self.seat[k] - face };
+        }
+        shift
+    }
+
+    /// Pushes the stock against the fixed jaw, along the clamping axis. False without both a
+    /// fixed and a moving part.
+    pub fn against_fixed(&mut self, size: [f64; 3]) -> bool {
+        let Some((k, s)) = self.clamp_dir(size) else { return false };
+        let Some(face) = self.face(JawRole::Fixed, k, s < 0.0) else { return false };
+        self.seat[k] = if s > 0.0 { face } else { face - size[k] };
+        true
+    }
+
+    /// The model with its moving parts closed on stock of `size`, in the model's frame.
+    pub fn placed(&self, size: [f64; 3]) -> Vec<Tri> {
+        let d = self.clamp_shift(size);
+        self.tris.iter().enumerate().map(|(i, t)| if self.role_of(i) == JawRole::Moving { t.map(|p| [p[0] + d[0], p[1] + d[1], p[2] + d[2]]) } else { *t }).collect()
+    }
+
+    /// Each part with its role, closed on the stock, in the work frame: for drawing.
+    pub fn work_parts(&self, size: [f64; 3]) -> Vec<(JawRole, Vec<Tri>)> {
+        let all = self.work(size);
+        self.bodies.iter().enumerate().map(|(b, (_, r))| (self.roles.get(b).copied().unwrap_or_default(), all[r.clone()].to_vec())).collect()
     }
 
     fn origin(&self, size: [f64; 3]) -> [f64; 3] {
         [self.seat[0], self.seat[1], self.seat[2] + size[2]]
     }
 
-    /// In the work frame, for stock of `size`.
+    /// In the work frame, for stock of `size`, the moving jaw closed on it.
     pub fn work(&self, size: [f64; 3]) -> Vec<Tri> {
         let o = self.origin(size);
-        self.tris.iter().map(|t| t.map(|p| [p[0] - o[0], p[1] - o[1], p[2] - o[2]])).collect()
+        self.placed(size).iter().map(|t| t.map(|p| [p[0] - o[0], p[1] - o[1], p[2] - o[2]])).collect()
     }
 
     /// Sets the stock down on the highest part of the model under it: a step's ledge, or the
-    /// floor between plain jaws.
+    /// floor between plain jaws. Not on the moving jaw: it closes on the stock's side.
     pub fn drop(&mut self, size: [f64; 3]) {
         let e = 0.01; // clear of the walls it sits against
         let r = [self.seat[0] + e, self.seat[1] + e, self.seat[0] + size[0] - e, self.seat[1] + size[1] - e];
-        let top = self.tris.iter().filter_map(|t| top_in(t, r)).fold(f64::MIN, f64::max);
+        let top = self.tris.iter().enumerate().filter(|&(i, _)| self.role_of(i) != JawRole::Moving).filter_map(|(_, t)| top_in(t, r)).fold(f64::MIN, f64::max);
         if top > f64::MIN {
             self.seat[2] = top;
         }
     }
 
     /// Where a view ray (work frame) first meets the model: the point in the model's frame and
-    /// that face's normal, turned towards the viewer, and how far along the ray it is.
-    pub fn pick(&self, size: [f64; 3], (o, d): (Vec3, Vec3)) -> Option<([f64; 3], [f64; 3], f64)> {
+    /// that face's normal, turned towards the viewer, how far along the ray it is, and the part hit.
+    pub fn pick(&self, size: [f64; 3], (o, d): (Vec3, Vec3)) -> Option<([f64; 3], [f64; 3], f64, usize)> {
         let w = self.origin(size);
         let (o, d) = ([o.x + w[0], o.y + w[1], o.z + w[2]], [d.x, d.y, d.z]);
         let sub = |a: [f64; 3], b: [f64; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
         let cross = |a: [f64; 3], b: [f64; 3]| [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
         let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
-        let mut best: Option<(f64, [f64; 3])> = None;
-        for &[a, b, c] in &self.tris {
+        let mut best: Option<(f64, [f64; 3], usize)> = None;
+        for (i, &[a, b, c]) in self.placed(size).iter().enumerate() {
             // Möller–Trumbore
             let (e1, e2) = (sub(b, a), sub(c, a));
             let p = cross(d, e2);
@@ -542,10 +644,10 @@ impl Holder {
             if u >= 0.0 && v >= 0.0 && u + v <= 1.0 && t > 0.0 && best.is_none_or(|b| t < b.0) {
                 let n = cross(e1, e2);
                 let (l, s) = (dot(n, n).sqrt(), if dot(n, d) > 0.0 { -1.0 } else { 1.0 });
-                best = Some((t, [s * n[0] / l, s * n[1] / l, s * n[2] / l]));
+                best = Some((t, [s * n[0] / l, s * n[1] / l, s * n[2] / l], i));
             }
         }
-        best.map(|(t, n)| ([o[0] + d[0] * t, o[1] + d[1] * t, o[2] + d[2] * t], n, t))
+        best.map(|(t, n, i)| ([o[0] + d[0] * t, o[1] + d[1] * t, o[2] + d[2] * t], n, t, self.body_of(i).unwrap_or(0)))
     }
 
     /// Seats the stock by a clicked face: on a face looking up it sits on it, against a wall
@@ -627,6 +729,8 @@ struct Snap {
     ops: Vec<Op>,
     xforms: Vec<Xf>,
     seat: Option<[f64; 3]>,
+    #[serde(default)]
+    roles: Vec<JawRole>,
     material: String,
     tabs: bool,
     tab_opts: cam::TabOpts,
@@ -637,8 +741,12 @@ struct Snap {
 /// App-wide choices, kept beside the machine files.
 #[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Settings {
-    #[serde(default)]
+    /// Before themes: dark mode on. Read once, to pick the theme for old settings files.
+    #[serde(default, skip_serializing)]
     pub dark: bool,
+    /// The theme's id, from theme::THEMES.
+    #[serde(default)]
+    pub theme: String,
     /// ffmpeg's path, for the camera; empty: found on the PATH.
     #[serde(default)]
     pub ffmpeg: String,
@@ -669,6 +777,10 @@ pub(crate) struct App {
     holder: Option<Holder>,
     vises: Vec<std::path::PathBuf>,
     placing_jaws: bool,
+    /// The vise part lit up in the view (hovered in the parts list).
+    vise_hl: Option<usize>,
+    /// While set, a click on a vise part gives it this role instead of seating the stock.
+    assigning: Option<JawRole>,
     sliced: Option<Sliced>,
     /// The job changed since it was calculated.
     stale: bool,
@@ -748,9 +860,11 @@ impl Default for App {
         if machines.is_empty() {
             machines.push(Machine::new("My CNC"));
         }
-        let settings: Settings = std::fs::read(settings_file()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-        let mut view = view::View::default();
-        view.dark = settings.dark;
+        let mut settings: Settings = std::fs::read(settings_file()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        if settings.theme.is_empty() {
+            settings.theme = if settings.dark { "dark" } else { "light" }.into();
+        }
+        let view = view::View::default();
         App {
             tab: Tab::Home,
             machines,
@@ -766,6 +880,8 @@ impl Default for App {
             project_path: None,
             vises: std::fs::read(vises_file()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default(),
             placing_jaws: false,
+            vise_hl: None,
+            assigning: None,
             sliced: None,
             stale: false,
             slicing: None,
@@ -848,7 +964,7 @@ fn opt(ui: &mut egui::Ui, label: &str, v: &mut Option<f64>, hint: Option<f64>, u
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         if !self.styled {
-            theme::apply(ui.ctx(), self.settings.dark);
+            theme::apply(ui.ctx(), &self.settings.theme);
             self.styled = true;
         }
         self.sync_machines();
@@ -901,7 +1017,7 @@ impl eframe::App for App {
         if let Some(n) = self.note.take() {
             self.say(Level::Info, n);
         }
-        let bar_frame = egui::Frame::new().fill(theme::PANEL).inner_margin(egui::Margin::symmetric(8, 4)).stroke(egui::Stroke::new(1.0, theme::LINE));
+        let bar_frame = egui::Frame::new().fill(theme::panel()).inner_margin(egui::Margin::symmetric(8, 4)).stroke(egui::Stroke::new(1.0, theme::line()));
         Panel::top("bar").frame(bar_frame).show(ui, |ui| self.top_bar(ui));
         match self.log_mode {
             LogMode::Docked => {
@@ -1001,8 +1117,8 @@ impl App {
             for (t, level, msg) in &self.log {
                 let colour = match level {
                     Level::Info => ui.visuals().text_color(),
-                    Level::Warning => theme::WARN,
-                    Level::Error => theme::ERR,
+                    Level::Warning => theme::warn(),
+                    Level::Error => theme::err(),
                 };
                 ui.horizontal_wrapped(|ui| {
                     ui.weak(format!("{:02}:{:02}", (*t / 60.0) as u32, (*t % 60.0) as u32));
@@ -1064,6 +1180,7 @@ impl App {
             ops: self.ops.clone(),
             xforms: self.model.as_ref().map_or(Vec::new(), |m| m.xforms.clone()),
             seat: self.holder.as_ref().map(|h| h.seat),
+            roles: self.holder.as_ref().map_or(Vec::new(), |h| h.roles.clone()),
             material: self.material.clone(),
             tabs: self.tabs,
             tab_opts: self.tab_opts,
@@ -1084,6 +1201,9 @@ impl App {
             m.reapply();
         }
         if let (Some(h), Some(seat)) = (&mut self.holder, s.seat) {
+            if s.roles.len() == h.roles.len() {
+                h.roles = s.roles;
+            }
             h.seat = seat;
         }
         (self.material, self.tabs, self.tab_opts, self.two_sided) = (s.material, s.tabs, s.tab_opts, s.two_sided);
@@ -1138,6 +1258,7 @@ impl App {
             dxf: self.model.as_ref().and_then(|m| m.dxf.as_ref()).map(|d| (d.depth, d.pockets)),
             stock: self.stock.clone(),
             vise: self.holder.as_ref().map(|h| (h.path.clone(), h.seat)),
+            vise_roles: self.holder.as_ref().map_or(Vec::new(), |h| h.roles.clone()),
             machine: self.machine().name.clone(),
             material: self.material.clone(),
             ops: self.ops.clone(),
@@ -1208,7 +1329,13 @@ impl App {
         }
         self.stock = p.stock;
         self.holder = match p.vise {
-            Some((vise, seat)) => Some(Holder { seat, ..Holder::open(&vise, self.stock.size)? }),
+            Some((vise, seat)) => {
+                let mut h = Holder { seat, ..Holder::open(&vise, self.stock.size)? };
+                if p.vise_roles.len() == h.roles.len() {
+                    h.roles = p.vise_roles;
+                }
+                Some(h)
+            }
             None => None,
         };
         match self.machines.iter().position(|m| m.name == p.machine) {
@@ -1334,7 +1461,26 @@ impl App {
                 scene.meshes.push(SceneMesh::solid(mesh(&jaws), Rgb(90, 110, 140)));
             }
             if let Some(h) = &self.holder {
-                scene.meshes.push(SceneMesh::solid(mesh(&h.work(self.stock.size)), Rgb(120, 140, 110)));
+                // the base in green, the fixed jaw darker, moving parts amber; the part named in the
+                // list under the pointer lit up
+                let (mut base, mut lit) = (Vec::new(), Vec::new());
+                for (b, (role, tris)) in h.work_parts(self.stock.size).into_iter().enumerate() {
+                    if self.vise_hl == Some(b) {
+                        lit.extend(tris);
+                        continue;
+                    }
+                    match role {
+                        JawRole::Base => base.extend(tris),
+                        JawRole::Fixed => scene.meshes.push(SceneMesh::solid(mesh(&tris), Rgb(84, 104, 80))),
+                        JawRole::Moving => scene.meshes.push(SceneMesh::solid(mesh(&tris), Rgb(196, 150, 72))),
+                    }
+                }
+                if !base.is_empty() {
+                    scene.meshes.push(SceneMesh::solid(mesh(&base), Rgb(120, 140, 110)));
+                }
+                if !lit.is_empty() {
+                    scene.meshes.push(SceneMesh::solid(mesh(&lit), Rgb(60, 170, 240)));
+                }
             }
         }
         if let (true, Some(s)) = (previewing, &self.sliced)
@@ -1351,7 +1497,7 @@ impl App {
             }
         }
         let step = 10.0;
-        let grid = if self.view.dark { Rgb(90, 90, 100) } else { Rgb(200, 202, 208) };
+        let grid = if theme::p().dark { Rgb(90, 90, 100) } else { Rgb(200, 202, 208) };
         for k in 0..=(sx / step) as usize {
             let x = k as f64 * step;
             scene.grid.push(SceneLine { alpha: 0.5, ..line(vec![view::v([x, 0.0, -sz]), view::v([x, sy, -sz])], grid, 1.0) });
@@ -1583,12 +1729,40 @@ mod tests {
         assert_eq!(s.entry((Vec3::new(-5.0, 10.0, -5.0), Vec3::new(1.0, 0.0, 0.0))), Some(5.0));
     }
 
+    /// Parts of a vise file with roles: the stock goes against the fixed jaw and the moving
+    /// jaw, with its screw, slides in to touch the stock's far side.
+    #[test]
+    fn moving_jaw_closes_on_the_stock() {
+        let body = |lo, hi| io::Body { tris: cam::box_tris(lo, hi), ..Default::default() };
+        let parts = vec![
+            body([0.0, 0.0, 0.0], [200.0, 60.0, 20.0]),    // base
+            body([0.0, 0.0, 20.0], [20.0, 60.0, 50.0]),    // fixed jaw, face at x 20
+            body([150.0, 0.0, 20.0], [170.0, 60.0, 50.0]), // moving jaw, drawn open, face at x 150
+            body([170.0, 25.0, 30.0], [220.0, 35.0, 40.0]), // its screw
+        ];
+        let mut h = Holder::from_bodies("v".into(), Default::default(), parts, [40.0, 10.0, 20.0]);
+        let size = [60.0, 40.0, 25.0];
+        assert_eq!(h.clamp_shift(size), [0.0; 3], "all base: nothing moves");
+        h.roles = vec![JawRole::Base, JawRole::Fixed, JawRole::Moving, JawRole::Moving];
+        assert_eq!(h.clamp_dir(size), Some((0, 1.0)));
+        assert!(h.against_fixed(size));
+        assert_eq!(h.seat[0], 20.0);
+        // stock spans x 20..80, so the jaw face comes from 150 to 80, the screw with it
+        assert_eq!(h.clamp_shift(size), [-70.0, 0.0, 0.0]);
+        let (lo, hi) = bbox(&h.placed(size)[h.bodies[3].1.clone()]);
+        assert_eq!((lo[0], hi[0]), (100.0, 150.0));
+        // the moving jaw is not a ledge to drop onto
+        h.seat[2] = 99.0;
+        h.drop(size);
+        assert_eq!(h.seat[2], 20.0);
+    }
+
     #[test]
     fn seats_stock_in_a_vise() {
         let mut tris = cam::box_tris([0.0, 0.0, -20.0], [100.0, 50.0, -10.0]); // floor
         tris.extend(cam::box_tris([0.0, 0.0, -10.0], [10.0, 50.0, 20.0])); // left jaw
         tris.extend(cam::box_tris([10.0, 0.0, -10.0], [15.0, 50.0, 0.0])); // its ledge
-        let mut h = Holder { name: "v".into(), path: Default::default(), tris, seat: [20.0, 10.0, 99.0] };
+        let mut h = Holder::from_bodies("v".into(), Default::default(), vec![io::Body { tris, ..Default::default() }], [20.0, 10.0, 99.0]);
         h.drop([60.0, 30.0, 15.0]);
         assert_eq!(h.seat[2], -10.0);
         let wide = [80.0, 30.0, 15.0];
@@ -1596,10 +1770,10 @@ mod tests {
         h.drop(wide);
         assert_eq!(h.seat[2], 0.0);
         // looking down at the ledge, at x 12.5 in the vise: work x 0.5
-        let (p, n, _) = h.pick(wide, (Vec3::new(0.5, 5.0, 50.0), Vec3::new(0.0, 0.0, -1.0))).unwrap();
+        let (p, n, _, _) = h.pick(wide, (Vec3::new(0.5, 5.0, 50.0), Vec3::new(0.0, 0.0, -1.0))).unwrap();
         assert!((p[2] - 0.0).abs() < 1e-9 && n[2] > 0.99);
         // looking at the jaw's inner face from the right, below its top
-        let (p, n, _) = h.pick(wide, (Vec3::new(50.0, 5.0, -10.0), Vec3::new(-1.0, 0.0, 0.0))).unwrap();
+        let (p, n, _, _) = h.pick(wide, (Vec3::new(50.0, 5.0, -10.0), Vec3::new(-1.0, 0.0, 0.0))).unwrap();
         assert!(h.seat_on(wide, p, n));
         assert!((h.seat[0] - 10.0).abs() < 1e-9);
     }

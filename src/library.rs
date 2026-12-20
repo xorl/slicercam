@@ -90,9 +90,9 @@ const KINDS: [ToolKind; 4] = [ToolKind::Flat, ToolKind::Ball, ToolKind::Drill, T
 fn tool_picture(ui: &mut egui::Ui, t: &Tool) {
     let (rect, _) = ui.allocate_exact_size(vec2(150.0, 210.0), egui::Sense::hover());
     let p = ui.painter_at(rect);
-    p.rect_filled(rect, 6.0, Color32::from_rgb(246, 247, 249));
-    let s = Stroke::new(1.5, theme::INK);
-    let thin = Stroke::new(1.0, theme::MUTED);
+    p.rect_filled(rect, 6.0, theme::or_light(Color32::from_rgb(246, 247, 249), |p| p.field));
+    let s = Stroke::new(1.5, theme::ink());
+    let thin = Stroke::new(1.0, theme::muted());
     let cx = rect.center().x;
     let (w, shank_top, flute_top, tip) = (36.0, rect.top() + 18.0, rect.top() + 100.0, rect.top() + 170.0);
     p.rect_stroke(Rect::from_min_max(pos2(cx - w / 2.0, shank_top), pos2(cx + w / 2.0, flute_top)), 2.0, s, StrokeKind::Middle);
@@ -122,12 +122,12 @@ fn tool_picture(ui: &mut egui::Ui, t: &Tool) {
     // diameter, under the tip
     let y = tip + 14.0;
     p.line_segment([pos2(cx - w / 2.0, y), pos2(cx + w / 2.0, y)], thin);
-    p.text(pos2(cx, y + 9.0), egui::Align2::CENTER_CENTER, format!("Ø {:.3}", t.diameter), egui::FontId::proportional(11.0), theme::INK);
+    p.text(pos2(cx, y + 9.0), egui::Align2::CENTER_CENTER, format!("Ø {:.3}", t.diameter), egui::FontId::proportional(11.0), theme::ink());
     // flute length, at the side
     let x = cx + w / 2.0 + 12.0;
     p.line_segment([pos2(x, flute_top), pos2(x, tip)], thin);
     let fl = t.flute_len.map_or("flute ?".into(), |l| format!("{l:.1}"));
-    p.text(pos2(x + 4.0, (flute_top + tip) / 2.0), egui::Align2::LEFT_CENTER, fl, egui::FontId::proportional(11.0), theme::INK);
+    p.text(pos2(x + 4.0, (flute_top + tip) / 2.0), egui::Align2::LEFT_CENTER, fl, egui::FontId::proportional(11.0), theme::ink());
 }
 
 impl App {

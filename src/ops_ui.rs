@@ -46,7 +46,7 @@ const KINDS: [OpKind; 8] = [OpKind::Face, OpKind::Rough, OpKind::Waterline, OpKi
 impl App {
     pub(crate) fn operations_ui(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            theme::draw(ui.painter(), Rect::from_min_size(ui.cursor().min + vec2(0.0, 2.0), vec2(18.0, 18.0)), Icon::Pocket, theme::ACCENT);
+            theme::draw(ui.painter(), Rect::from_min_size(ui.cursor().min + vec2(0.0, 2.0), vec2(18.0, 18.0)), Icon::Pocket, theme::accent());
             ui.add_space(24.0);
             ui.heading("Operations");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -60,7 +60,7 @@ impl App {
             let w = (ui.available_width() - 8.0) / 2.0;
             for (two, label) in [(false, "Top only"), (true, "Top, then bottom")] {
                 let on = self.two_sided == two;
-                let b = egui::Button::new(egui::RichText::new(label).color(if on { theme::ACCENT } else { theme::INK })).fill(if on { theme::ACCENT_SOFT } else { Color32::TRANSPARENT }).min_size(vec2(w, 26.0));
+                let b = egui::Button::new(egui::RichText::new(label).color(if on { theme::accent() } else { theme::ink() })).fill(if on { theme::accent_soft() } else { Color32::TRANSPARENT }).min_size(vec2(w, 26.0));
                 if ui.add(b).on_hover_text(if two { "Cut the top half, turn the part over front to back, cut the bottom half" } else { "Cut from the top only" }).clicked() {
                     self.two_sided = two;
                 }
@@ -71,7 +71,7 @@ impl App {
         }
         let tool_names: Vec<String> = self.kit().tools.iter().map(|t| t.name.clone()).collect();
         if tool_names.is_empty() {
-            ui.colored_label(theme::WARN, "This machine has no tools yet: add or import some in the tool library.");
+            ui.colored_label(theme::warn(), "This machine has no tools yet: add or import some in the tool library.");
             if ui.button("Open the tool library").clicked() {
                 self.lib.tools_open = true;
             }
@@ -88,8 +88,8 @@ impl App {
         let (mut remove, mut up, mut down, mut dup, mut open) = (None, None, None, None, None);
         let n = self.ops.len();
         for (i, op) in self.ops.iter_mut().enumerate() {
-            let fill = if op.enabled { theme::PANEL } else { Color32::from_rgb(246, 247, 249) };
-            let r = egui::Frame::new().fill(fill).stroke(Stroke::new(1.0, theme::LINE)).corner_radius(8.0).inner_margin(8.0).show(ui, |ui| {
+            let fill = if op.enabled { theme::panel() } else { theme::or_light(Color32::from_rgb(246, 247, 249), |p| p.field) };
+            let r = egui::Frame::new().fill(fill).stroke(Stroke::new(1.0, theme::line())).corner_radius(8.0).inner_margin(8.0).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
                     let (ir, _) = ui.allocate_exact_size(vec2(30.0, 30.0), egui::Sense::hover());
@@ -97,13 +97,13 @@ impl App {
                     theme::draw(ui.painter(), ir.shrink(4.0), icon_of(op.kind), Color32::WHITE);
                     ui.vertical(|ui| {
                         let title = egui::RichText::new(format!("#{} {}", i + 1, op_label(op.kind))).strong();
-                        ui.label(if op.enabled { title } else { title.color(theme::MUTED) });
+                        ui.label(if op.enabled { title } else { title.color(theme::muted()) });
                         let tool = machine.tool(&op.tool);
                         let line = match tool {
                             Some(t) => format!("{} · Ø{:.3}", t.name, t.diameter),
                             None => format!("{} (missing)", op.tool),
                         };
-                        ui.label(egui::RichText::new(line).small().color(if tool.is_some() { theme::MUTED } else { theme::ERR }));
+                        ui.label(egui::RichText::new(line).small().color(if tool.is_some() { theme::muted() } else { theme::err() }));
                     });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if theme::icon_button(ui, Icon::Trash, "Delete").clicked() {
@@ -126,7 +126,7 @@ impl App {
             });
             let click = ui.interact(r.response.rect, egui::Id::unique(("op card", i)), egui::Sense::click());
             if click.hovered() {
-                ui.painter().rect_stroke(r.response.rect, 8.0, Stroke::new(1.5, theme::ACCENT), egui::StrokeKind::Inside);
+                ui.painter().rect_stroke(r.response.rect, 8.0, Stroke::new(1.5, theme::accent()), egui::StrokeKind::Inside);
             }
             if click.on_hover_text("Click to edit").clicked() {
                 open = Some(i);
@@ -165,7 +165,7 @@ impl App {
                 }
             }
             Err(e) => {
-                ui.colored_label(theme::WARN, e);
+                ui.colored_label(theme::warn(), e);
             }
         });
     }
@@ -244,7 +244,7 @@ impl App {
                     ui.label(egui::RichText::new(&t.name).strong());
                 }
                 None => {
-                    ui.colored_label(theme::ERR, if op.tool.is_empty() { "No tool chosen".to_string() } else { format!("{} is not in this machine's tools", op.tool) });
+                    ui.colored_label(theme::err(), if op.tool.is_empty() { "No tool chosen".to_string() } else { format!("{} is not in this machine's tools", op.tool) });
                 }
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -256,7 +256,7 @@ impl App {
         if let Some(t) = &tool {
             ui.weak(format!("{} · Ø{:.3} mm{}", crate::library::kind_name(t.kind).trim_end_matches('s'), t.diameter, t.flute_len.map_or(String::new(), |l| format!(" · cuts {l:.1} mm deep"))));
             if !fits(op.kind, t.kind) {
-                ui.colored_label(theme::WARN, format!("{} usually needs a {}.", op_label(op.kind), match op.kind {
+                ui.colored_label(theme::warn(), format!("{} usually needs a {}.", op_label(op.kind), match op.kind {
                     OpKind::Drill => "drill",
                     OpKind::Chamfer => "V bit",
                     _ => "flat end mill",
@@ -273,7 +273,7 @@ impl App {
                 ));
             }
             None => {
-                ui.colored_label(theme::WARN, "The tool has no cutting data for this material: tick and set each number.");
+                ui.colored_label(theme::warn(), "The tool has no cutting data for this material: tick and set each number.");
             }
         }
 
