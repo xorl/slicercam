@@ -43,6 +43,29 @@ impl App {
         });
         egui::CentralPanel::default().show(ui, |ui| {
             ui.add_space(14.0);
+            // a job auto-saved before it had a file of its own, from a session that ended
+            let recovery = crate::recovery_file();
+            if self.model.is_none() && recovery.exists() {
+                let when = std::fs::metadata(&recovery).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).map(ago);
+                egui::Frame::new().fill(theme::panel()).stroke(Stroke::new(1.0, theme::accent())).corner_radius(8.0).inner_margin(10.0).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.vertical(|ui| {
+                            ui.strong("A job that was never saved");
+                            ui.weak(format!("Auto-saved {}. Open it to carry on, then save it.", when.unwrap_or_else(|| "earlier".into())));
+                        });
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.button("Discard").clicked() {
+                                let _ = std::fs::remove_file(&recovery);
+                            }
+                            if ui.button("Recover").clicked() {
+                                self.recover();
+                            }
+                        });
+                    });
+                });
+                ui.add_space(10.0);
+            }
             ui.horizontal(|ui| {
                 ui.heading("Recent jobs");
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {

@@ -49,6 +49,16 @@ impl App {
                     self.save_project_now(true);
                     ui.close();
                 }
+                let mut on = !self.settings.autosave_off;
+                let hint = "Saves the job a few seconds after each change: to its file, or to a recovery copy until it has one";
+                if ui.checkbox(&mut on, "Auto-save").on_hover_text(hint).changed() {
+                    self.settings.autosave_off = !on;
+                    self.save_settings();
+                }
+                if let (true, Some(t)) = (on, self.autosaved_at) {
+                    let s = t.elapsed().as_secs();
+                    ui.weak(if s < 60 { format!("saved {s} s ago") } else { format!("saved {} min ago", s / 60) });
+                }
                 ui.separator();
                 if ui.button("Open model…").clicked() {
                     self.open_model_dialog();
@@ -249,6 +259,11 @@ impl App {
                         s.part_at[1] = (s.size[1] - size[1]) / 2.0;
                         changed = true;
                     }
+                    if changed {
+                        // placed by hand: it stays centred only if that is where it was put
+                        s.centred = s.is_centred(size);
+                    }
+                    ui.weak(if s.centred { "Kept centred when the stock or part changes size." } else { "Stays where it is put." });
                 }
                 Rail::Rotate => {
                     ui.horizontal(|ui| {
@@ -510,6 +525,7 @@ impl App {
             p.text(t + n * 24.0, egui::Align2::CENTER_CENTER, AXES[k], egui::FontId::proportional(13.0), colour);
             if r.drag_started() {
                 self.drag = Some((k, self.stock.part_at));
+                self.stock.centred = false; // or it would snap back while dragged
             }
             if r.dragged()
                 && let Some((axis, _)) = self.drag
@@ -529,6 +545,9 @@ impl App {
                 // snap to 0.1 mm so typed and dragged values read cleanly
                 for v in &mut self.stock.part_at {
                     *v = (*v * 10.0).round() / 10.0;
+                }
+                if let Some(m) = &self.model {
+                    self.stock.centred = self.stock.is_centred(m.size());
                 }
                 (self.drag, self.dirty) = (None, true);
             }
@@ -740,7 +759,7 @@ impl App {
                     if let Some(m) = &self.model {
                         let s = m.size();
                         if ui.small_button("Fit to the part (+5 mm)").clicked() {
-                            (self.stock.size, self.stock.part_at, changed) = ([s[0] + 10.0, s[1] + 10.0, s[2]], [5.0, 5.0, 0.0], true);
+                            (self.stock.size, self.stock.part_at, self.stock.centred, changed) = ([s[0] + 10.0, s[1] + 10.0, s[2]], [5.0, 5.0, 0.0], true, true);
                         }
                     }
                 });
@@ -751,6 +770,25 @@ impl App {
                 ui.colored_label(theme::warn(), "The part runs below the stock: cutting stops at the stock bottom.");
             }
             ui.small("Work zero: X/Y at the stock's front-left corner, Z at its top.");
+            ui.add_space(6.0);
+            changed |= ui
+                .checkbox(&mut self.stock.keep_outside, "Leave the stock round the part")
+                .on_hover_text("Cut only a slot round the part, 1.5 tools wide, instead of clearing all the stock outside it. Quicker, and it leaves a frame for the vise to hold.")
+                .changed();
+            if self.stock.keep_outside {
+                let through = self.model.as_ref().is_some_and(|m| self.stock.part_at[2] + m.size()[2] >= self.stock.size[2] - 0.01);
+                if through {
+                    ui.small("The slot goes through the stock, so the part comes free at the end. Hold it with:");
+                    let was = (self.tabs, self.tab_opts);
+                    self.holding_ui(ui);
+                    changed |= was != (self.tabs, self.tab_opts);
+                    if !self.tabs {
+                        ui.colored_label(theme::warn(), "Nothing holds the part once the slot is through.");
+                    }
+                } else {
+                    ui.small("The part stays joined to the stock below it; cut it off after.");
+                }
+            }
         });
         egui::CollapsingHeader::new(egui::RichText::new("Workholding").strong()).default_open(!self.stock.jaws.is_empty() || self.holder.is_some()).show(ui, |ui| {
             changed |= self.workholding_ui(ui);

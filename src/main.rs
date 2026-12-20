@@ -336,6 +336,7 @@ impl Model {
             floor: floor_of(&part, stock.size[2]),
             safe_z: stock.safe_z,
             res: stock.res,
+            keep_outside: stock.keep_outside,
             progress: None,
         };
         (part, setup)
@@ -395,9 +396,28 @@ pub struct Stock {
     pub jaw_overhang: f64,
     pub safe_z: f64,
     pub res: f64,
+    /// Keep the part centred in X/Y as the stock or the part changes size. Off once the part is
+    /// placed anywhere else by hand (or by a setup file); off in jobs saved before this existed.
+    #[serde(default)]
+    pub centred: bool,
+    /// Leave the material outside the part standing: cut only a slot round the part, a tool
+    /// wide, instead of clearing the whole stock down to the part's floor. Off in older jobs.
+    #[serde(default)]
+    pub keep_outside: bool,
 }
 
 impl Stock {
+    /// Where the part's lowest X/Y corner goes to sit in the middle of the stock.
+    pub fn centre_of(&self, part: [f64; 3]) -> [f64; 2] {
+        [(self.size[0] - part[0]) / 2.0, (self.size[1] - part[1]) / 2.0]
+    }
+
+    /// Whether the part (of this size) sits in the middle of the stock in X and Y.
+    pub fn is_centred(&self, part: [f64; 3]) -> bool {
+        let c = self.centre_of(part);
+        (self.part_at[0] - c[0]).abs() < 0.05 && (self.part_at[1] - c[1]).abs() < 0.05
+    }
+
     pub fn jaw_tris(&self) -> Vec<Tri> {
         let [sx, sy, sz] = self.size;
         let (t, o, top, bottom) = (self.jaw_thickness, self.jaw_overhang, -sz + self.grip, -sz - 10.0);
@@ -760,10 +780,28 @@ pub(crate) struct Settings {
     /// Jobs opened or saved lately, newest first.
     #[serde(default)]
     pub recent: Vec<std::path::PathBuf>,
+    /// Auto-save turned off (it is on unless turned off).
+    #[serde(default)]
+    pub autosave_off: bool,
 }
 
 fn settings_file() -> std::path::PathBuf {
     tools::dir().with_file_name("settings.json")
+}
+
+/// Where a job that has no file of its own yet is auto-saved, to be recovered from.
+pub(crate) fn recovery_file() -> std::path::PathBuf {
+    tools::dir().with_file_name("recovery.scjob")
+}
+
+/// Writes through a temporary file, so a crash mid-write never leaves a half-written job.
+fn write_whole(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let tmp = path.with_extension("scjob.part");
+    std::fs::write(&tmp, bytes)?;
+    std::fs::rename(&tmp, path)
 }
 
 pub(crate) struct App {
@@ -824,6 +862,13 @@ pub(crate) struct App {
     gwatch: Option<sender::GWatch>,
     log_mode: LogMode,
     started: std::time::Instant,
+    /// The job as last written (saved or auto-saved), so auto-save writes only when it changed.
+    autosaved: Option<Vec<u8>>,
+    /// When auto-save last looked, and when it last wrote.
+    autosave_check: f64,
+    pub(crate) autosaved_at: Option<std::time::Instant>,
+    /// An auto-save that failed, said once until one works again.
+    autosave_failed: bool,
     // The workspace
     styled: bool,
     settings: Settings,
@@ -880,7 +925,7 @@ impl Default for App {
             saved: Vec::new(),
             material: String::new(),
             ops: Vec::new(),
-            stock: Stock { size: [100.0, 100.0, 20.0], part_at: [5.0, 5.0, 0.0], jaws: Vec::new(), grip: 5.0, jaw_thickness: 15.0, jaw_overhang: 20.0, safe_z: 5.0, res: 0.2 },
+            stock: Stock { size: [100.0, 100.0, 20.0], part_at: [5.0, 5.0, 0.0], jaws: Vec::new(), grip: 5.0, jaw_thickness: 15.0, jaw_overhang: 20.0, safe_z: 5.0, res: 0.2, centred: true, keep_outside: true },
             model: None,
             holder: None,
             model_path: None,
@@ -918,6 +963,10 @@ impl Default for App {
             gwatch: None,
             log_mode: LogMode::Hidden,
             started: std::time::Instant::now(),
+            autosaved: None,
+            autosave_check: 0.0,
+            autosaved_at: None,
+            autosave_failed: false,
             styled: false,
             settings,
             rail: None,
@@ -1058,6 +1107,7 @@ impl eframe::App for App {
             Tab::Device => self.device_page(ui),
         }
         self.track_undo(&ctx);
+        self.autosave(&ctx);
         self.save_machine();
     }
 }
@@ -1278,10 +1328,58 @@ impl App {
 
     fn save_project(&mut self, path: &Path) -> Result<(), String> {
         let json = serde_json::to_vec_pretty(&self.project()).map_err(|e| e.to_string())?;
-        std::fs::write(path, json).map_err(|e| format!("Could not save {}: {e}", path.display()))?;
+        write_whole(path, &json).map_err(|e| format!("Could not save {}: {e}", path.display()))?;
         self.project_path = Some(path.into());
         self.remember(path);
+        // it has a file of its own now: nothing left to recover
+        if self.autosaved.is_some() || recovery_file().exists() {
+            let _ = std::fs::remove_file(recovery_file());
+        }
+        self.autosaved = Some(json);
         Ok(())
+    }
+
+    /// Writes the job a few seconds after it changes, once nothing is being dragged or typed:
+    /// to its own file, or to the recovery file while it has none.
+    fn autosave(&mut self, ctx: &egui::Context) {
+        if self.settings.autosave_off || self.model.is_none() {
+            return;
+        }
+        let now = self.started.elapsed().as_secs_f64();
+        if now < self.autosave_check + 3.0 || ctx.input(|i| i.pointer.any_down()) || ctx.memory(|m| m.focused().is_some()) {
+            return;
+        }
+        self.autosave_check = now;
+        let Ok(json) = serde_json::to_vec_pretty(&self.project()) else { return };
+        if self.autosaved.as_ref() == Some(&json) {
+            return;
+        }
+        let path = self.project_path.clone().unwrap_or_else(recovery_file);
+        match write_whole(&path, &json) {
+            Ok(()) => {
+                (self.autosaved, self.autosaved_at, self.autosave_failed) = (Some(json), Some(std::time::Instant::now()), false);
+            }
+            Err(e) if !self.autosave_failed => {
+                self.autosave_failed = true;
+                self.say(Level::Warning, format!("auto-save could not write {}: {e}", path.display()));
+            }
+            Err(_) => {}
+        }
+    }
+
+    /// Opens the auto-saved job that never got a file of its own. It stays without one: saving
+    /// asks where.
+    pub(crate) fn recover(&mut self) {
+        let path = recovery_file();
+        match self.load_project(&path) {
+            Ok(()) => {
+                self.project_path = None;
+                self.autosaved = serde_json::to_vec_pretty(&self.project()).ok();
+                self.tab = Tab::Cam;
+                self.note = Some("recovered the job that was not saved: save it to keep it".into());
+            }
+            Err(e) => self.error = Some(e),
+        }
     }
 
     /// Save to the job's own file, or ask where.
@@ -1313,6 +1411,8 @@ impl App {
                 self.project_path = Some(path.into());
                 self.remember(path);
                 self.tab = Tab::Cam;
+                // as opened: auto-save writes it back only once something changes
+                self.autosaved = serde_json::to_vec_pretty(&self.project()).ok();
             }
             Err(e) => self.error = Some(e),
         }
@@ -1357,7 +1457,7 @@ impl App {
 
     /// A fresh job: everything about the part, the stock and the operations cleared.
     fn new_job(&mut self) {
-        (self.model, self.model_path, self.project_path, self.holder) = (None, None, None, None);
+        (self.model, self.model_path, self.project_path, self.holder, self.autosaved) = (None, None, None, None, None);
         (self.ops, self.sliced, self.previewing, self.editing, self.auto_notes) = (Vec::new(), None, false, None, Vec::new());
         self.stock.jaws.clear();
         (self.undo, self.redo, self.last, self.dirty, self.fit) = (Vec::new(), Vec::new(), None, true, true);
@@ -1374,7 +1474,11 @@ impl App {
         match Model::open(path) {
             Ok(m) => {
                 let size = m.size();
-                (self.stock.size, self.stock.part_at) = m.stock_from_file().unwrap_or(([size[0] + 10.0, size[1] + 10.0, size[2]], [5.0, 5.0, 0.0]));
+                // a setup file places the part in its own stock; otherwise it goes in the middle
+                // of stock 5 mm bigger a side, and stays centred until moved by hand
+                let from_file = m.stock_from_file();
+                self.stock.centred = from_file.is_none();
+                (self.stock.size, self.stock.part_at) = from_file.unwrap_or(([size[0] + 10.0, size[1] + 10.0, size[2]], [5.0, 5.0, 0.0]));
                 if let Some(s) = &m.setup {
                     self.stock.jaws.clear(); // the file's own vise holds it
                     self.holder = Some(Holder { name: format!("{} (from the file)", m.name), path: path.into(), ..s.holder.clone() });
@@ -1416,7 +1520,9 @@ impl App {
         setup.progress = Some(self.progress.clone());
         let avoid = self.avoid();
         let name = m.name.clone();
-        let tabs = (self.tabs && ops.iter().any(|o| o.kind == OpKind::Contour)).then_some(self.tab_opts);
+        // tabs hold the part where the last cut round it frees it: a cutout, or the slot left
+        // round it with the material outside kept
+        let tabs = (self.tabs && (self.stock.keep_outside || ops.iter().any(|o| o.kind == OpKind::Contour))).then_some(self.tab_opts);
         let two = self.two_sided;
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
@@ -1444,7 +1550,20 @@ impl App {
         (self.previewing, self.playing, self.dirty) = (false, false, true);
     }
 
+    /// With the part to stay centred, put it back in the middle of the stock in X/Y: after the
+    /// stock is resized, or the part turned, scaled or swapped. Runs whenever the scene changes.
+    fn keep_centred(&mut self) {
+        if let (true, Some(m)) = (self.stock.centred, &self.model) {
+            let c = self.stock.centre_of(m.size());
+            if (self.stock.part_at[0] - c[0]).abs() > 1e-9 || (self.stock.part_at[1] - c[1]).abs() > 1e-9 {
+                (self.stock.part_at[0], self.stock.part_at[1]) = (c[0], c[1]);
+                self.stale = self.sliced.is_some();
+            }
+        }
+    }
+
     fn rebuild_scene(&mut self) {
+        self.keep_centred();
         self.dirty = false;
         self.built_at = self.started.elapsed().as_secs_f64();
         let mut scene = Scene::default();
@@ -1668,6 +1787,39 @@ fn optional_cell(ui: &mut egui::Ui, v: &mut Option<f64>, max: f64) {
 mod tests {
     use super::*;
 
+    /// The part's place in the middle of the stock, and whether it is there.
+    #[test]
+    fn centres_the_part_in_the_stock() {
+        let mut s = Stock { size: [100.0, 60.0, 12.0], part_at: [0.0; 3], jaws: Vec::new(), grip: 5.0, jaw_thickness: 15.0, jaw_overhang: 20.0, safe_z: 5.0, res: 0.2, centred: true, keep_outside: false };
+        let part = [80.0, 50.0, 10.0];
+        assert_eq!(s.centre_of(part), [10.0, 5.0]);
+        assert!(!s.is_centred(part));
+        s.part_at = [10.0, 5.0, 2.0];
+        assert!(s.is_centred(part));
+        s.size[0] = 120.0;
+        assert!(!s.is_centred(part));
+    }
+
+    /// Jobs saved before these settings open as they were: not re-centred, stock cleared.
+    #[test]
+    fn old_jobs_keep_their_placement() {
+        let old = r#"{"size":[98.0,121.0,12.0],"part_at":[3.0,7.0,0.0],"jaws":[],"grip":5.0,"jaw_thickness":15.0,"jaw_overhang":20.0,"safe_z":5.0,"res":0.2}"#;
+        let s: Stock = serde_json::from_str(old).unwrap();
+        assert!(!s.centred && !s.keep_outside);
+    }
+
+    /// A whole write lands the bytes and leaves no temporary file behind.
+    #[test]
+    fn writes_a_job_whole() {
+        let dir = std::env::temp_dir().join(format!("slicercam-test-{}", std::process::id()));
+        let path = dir.join("job.scjob");
+        write_whole(&path, b"one").unwrap();
+        write_whole(&path, b"two").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"two");
+        assert!(!path.with_extension("scjob.part").exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// A stock box with a part inside and a jaw beside it: each body gets its role, and the
     /// jaw lands in the work frame.
     #[test]
@@ -1728,7 +1880,7 @@ mod tests {
     /// on a ledge seats it there, a click on a jaw face butts it up to it.
     #[test]
     fn rays_enter_the_stock() {
-        let s = Stock { size: [50.0, 20.0, 10.0], part_at: [0.0; 3], jaws: Vec::new(), grip: 5.0, jaw_thickness: 15.0, jaw_overhang: 20.0, safe_z: 5.0, res: 0.2 };
+        let s = Stock { size: [50.0, 20.0, 10.0], part_at: [0.0; 3], jaws: Vec::new(), grip: 5.0, jaw_thickness: 15.0, jaw_overhang: 20.0, safe_z: 5.0, res: 0.2, centred: false, keep_outside: false };
         let down = Vec3::new(0.0, 0.0, -1.0);
         assert_eq!(s.entry((Vec3::new(10.0, 10.0, 30.0), down)), Some(30.0));
         assert_eq!(s.entry((Vec3::new(60.0, 10.0, 30.0), down)), None);
