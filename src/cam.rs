@@ -816,7 +816,13 @@ pub fn plan(part: &[Tri], avoid: &[Tri], setup: &Setup, passes: &[Pass]) -> Resu
                         let h = todo.swap_remove(k);
                         // A through hole: a drill's point goes on past the bottom so it cuts full size.
                         let past = if p.op == OpKind::Drill { 0.3 * p.d } else { 0.0 };
-                        let bottom = if h.bottom <= -setup.stock[2] + 0.01 && through { h.bottom - past } else { h.bottom.max(setup.floor) };
+                        // Through the part, with the part cut free lower down (the stock under it
+                        // comes out with it): on through that too.
+                        let bottom = match setup.cut_out_at {
+                            Some(c) if h.bottom <= setup.floor + 0.01 && c < setup.floor => c - past,
+                            _ if h.bottom <= -setup.stock[2] + 0.01 && through => h.bottom - past,
+                            _ => h.bottom.max(setup.floor),
+                        };
                         let ring = |rho: f64| circle(h.at, rho, 0.0, res);
                         let left = |rho: f64| ring(rho).iter().any(|q| cutter.z(&stock, q[0], q[1]) > bottom + 0.01);
                         let rho_max = h.d / 2.0 - r;
@@ -1547,6 +1553,20 @@ pub(crate) mod tests {
         let ring: Vec<_> = moves.iter().filter(|m| m.pass == 1 && !m.rapid && m.p[2] < -5.9).collect();
         assert!(!ring.is_empty(), "the contour did not reach the floor");
         assert!(ring.iter().all(|m| (out(m) - contour.d / 2.0).abs() < 0.5), "the contour is off the outline");
+    }
+
+    /// A hole through a part that is cut free below its bottom (the stock under it comes out
+    /// with it) goes on through that stock too; without the cutout it stops at the part's bottom.
+    #[test]
+    fn holes_go_through_with_the_cutout() {
+        let mut setup = Setup { stock: [40.0, 40.0, 8.0], floor: -4.0, safe_z: 5.0, res: 0.2, ..Default::default() };
+        setup.holes = vec![Hole { at: [20.0, 20.0], d: 8.0, top: 0.0, bottom: -4.0 }];
+        let block = box_tris([10.0, 10.0, -4.0], [30.0, 30.0, 0.0]);
+        let bore = [pass(OpKind::Bore, 3.0, 1.0, 0.0)];
+        let deepest = |s: &Setup| plan(&block, &[], s, &bore).unwrap().moves.iter().filter(|m| !m.rapid).map(|m| m.p[2]).fold(f64::MAX, f64::min);
+        assert!((deepest(&setup) + 4.0).abs() < 1e-6);
+        setup.cut_out_at = Some(-8.0);
+        assert!((deepest(&setup) + 8.0).abs() < 1e-6, "bored to {}", deepest(&setup));
     }
 
     /// A part cut free keeps its tabs (one a side here) bridging it to the stock, at the floor.

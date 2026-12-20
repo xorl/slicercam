@@ -405,8 +405,8 @@ pub struct Stock {
     #[serde(default)]
     pub centred: bool,
     /// Leave the material outside the part standing: cut only a slot round the part, a tool
-    /// wide, instead of clearing the whole stock down to the part's floor. Off in older jobs.
-    #[serde(default)]
+    /// wide, instead of clearing the whole stock down to the part's floor. On in older jobs too.
+    #[serde(default = "yes")]
     pub keep_outside: bool,
     /// How far the tool's edge keeps from the vise and jaws sideways: nothing is cut below
     /// their top closer than this. 3 mm in jobs saved before it existed too.
@@ -416,6 +416,10 @@ pub struct Stock {
     /// spoilboard (nothing holds it up off it): otherwise a cutout stops short of the bottom.
     #[serde(default)]
     pub force_through: bool,
+}
+
+fn yes() -> bool {
+    true
 }
 
 fn vise_gap() -> f64 {
@@ -1764,6 +1768,9 @@ fn slice_job(part: &[Tri], avoid: &[Tri], setup: &cam::Setup, passes: Vec<Pass>,
         s.warnings.push("the stock sits on the spoilboard: the 2D contour stops at the part's bottom, so the part stays joined to the stock below it. Hold the stock up off the spoilboard, or tick Cut through anyway under Stock".into());
     }
     let cut_out_at = (contour && may_go_through && !two_sided).then_some(-sz);
+    if !two_sided && !contour && floor > -sz + 0.01 {
+        s.warnings.push("no 2D contour: nothing cuts the part out of the stock. Tick Leave the stock round the part and press Auto plan, or add a 2D contour, to cut it out with tabs".into());
+    }
     let sides = if two_sided { vec![(part.to_vec(), mid), (cam::flip(part, setup.stock), -sz - mid)] } else { vec![(part.to_vec(), floor)] };
     for (k, (part, floor)) in sides.iter().enumerate() {
         // The second side's holes turned over with the part; its countersinks open downward then.
@@ -1854,7 +1861,7 @@ mod tests {
     fn old_jobs_keep_their_placement() {
         let old = r#"{"size":[98.0,121.0,12.0],"part_at":[3.0,7.0,0.0],"jaws":[],"grip":5.0,"jaw_thickness":15.0,"jaw_overhang":20.0,"safe_z":5.0,"res":0.2}"#;
         let s: Stock = serde_json::from_str(old).unwrap();
-        assert!(!s.centred && !s.keep_outside);
+        assert!(!s.centred && s.keep_outside, "old jobs leave the stock round the part, as new ones do");
         assert_eq!(s.vise_gap, 3.0, "old jobs keep clear of the vise too");
     }
 
