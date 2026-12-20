@@ -48,6 +48,8 @@ pub struct DevState {
     pub wco: [f64; 3],
     pub jog_feed: f64,
     pub settings: Vec<(String, String)>,
+    /// The line to resume a stopped job from, as the user set it.
+    pub resume_line: Option<usize>,
 }
 
 impl Default for DevState {
@@ -70,6 +72,7 @@ impl Default for DevState {
             wco: [0.0; 3],
             jog_feed: 1000.0,
             settings: Vec::new(),
+            resume_line: None,
         }
     }
 }
@@ -752,6 +755,25 @@ impl App {
                 ui.weak("Generate a job's toolpaths on the Prepare tab first.");
                 if ui.button("Go to Prepare").clicked() {
                     self.tab = Tab::Cam;
+                }
+            }
+        }
+        let link = self.link.as_ref().expect("checked above");
+        // After an error, alarm or stop: run the same program again from a line.
+        let stopped = link.machine.lock().ok().and_then(|m| if m.progress.is_none() { m.stopped_at } else { None });
+        if let (Some(at), Some(s)) = (stopped, &self.sliced)
+            && let Some((tool, g)) = self.next_program.checked_sub(1).and_then(|i| s.split.get(i))
+        {
+            let line = self.dev.resume_line.get_or_insert(at);
+            ui.horizontal(|ui| {
+                ui.label(format!("Stopped in {tool}. Resume from line"));
+                ui.add(egui::DragValue::new(line).range(1..=g.lines().count()));
+            });
+            ui.weak("Clear the cause first. The tool climbs to the job's safe height, goes over, spins up and plunges where that line starts.");
+            if ui.button("Resume").clicked() {
+                match link.stream_from(g, *line) {
+                    Ok(()) => self.dev.resume_line = None,
+                    Err(e) => self.error = Some(e),
                 }
             }
         }

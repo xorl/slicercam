@@ -28,6 +28,10 @@ pub struct Machine {
     pub log: VecDeque<String>,
     /// (lines acknowledged, lines in the job) while a job streams.
     pub progress: Option<(usize, usize)>,
+    /// Errors, alarms, holds and stops in a job, with the line they hit, for the app's log.
+    pub alerts: Vec<String>,
+    /// The program line to resume from after a job stopped.
+    pub stopped_at: Option<usize>,
 }
 
 impl Machine {
@@ -48,7 +52,8 @@ enum Msg {
     Line(String),
     Gone(String),
     Send(String),
-    Stream(Vec<String>),
+    /// The job's lines with their line numbers in the program.
+    Stream(Vec<(usize, String)>),
     Realtime(u8),
     Close,
 }
@@ -91,8 +96,18 @@ impl Link {
     }
 
     pub fn stream(&self, gcode: &str) {
-        let lines = gcode.lines().map(strip).filter(|l| !l.is_empty()).map(String::from).collect();
+        let lines = gcode.lines().enumerate().map(|(i, l)| (i + 1, strip(l).to_string())).filter(|(_, l)| !l.is_empty()).collect();
         let _ = self.tx.send(Msg::Stream(lines));
+    }
+
+    /// Runs `gcode` again from line `from` with [`resume_from`]'s way in; errors still name
+    /// the program's own line numbers.
+    pub fn stream_from(&self, gcode: &str, from: usize) -> Result<(), String> {
+        let r = resume_from(gcode, from)?;
+        let way_in = r.lines().count() - (gcode.lines().count() - from + 1);
+        let lines = r.lines().enumerate().map(|(i, l)| (if i < way_in { from } else { from + i - way_in }, strip(l).to_string())).filter(|(_, l)| !l.is_empty()).collect();
+        let _ = self.tx.send(Msg::Stream(lines));
+        Ok(())
     }
 
     /// `!` feed hold, `~` resume, `0x18` soft reset (also drops the rest of the job).
@@ -141,9 +156,14 @@ fn read_lines(mut r: Box<dyn Read + Send>, tx: Sender<Msg>) {
 }
 
 fn run(rx: Receiver<Msg>, mut w: Box<dyn Write + Send>, m: Arc<Mutex<Machine>>, rx_buffer: usize) {
-    let (mut job, mut manual) = (VecDeque::<String>::new(), VecDeque::<String>::new());
-    // Bytes of each line the controller holds, and whether it came from the job.
-    let mut inflight = VecDeque::<(usize, bool)>::new();
+    let (mut job, mut manual) = (VecDeque::<(usize, String)>::new(), VecDeque::<(usize, String)>::new());
+    // Bytes of each line the controller holds, and its job line (0: typed, not the job's).
+    let mut inflight = VecDeque::<(usize, usize, String)>::new();
+    // The last job line the controller took.
+    let mut taken = 0;
+    // ponytail: GRBL's planner holds ~16 taken lines ahead of the motion; read its Ln: field
+    // (line numbers on) to resume exactly
+    const PLANNER: usize = 16;
     let mut polled = Instant::now();
     let lock = || m.lock().unwrap_or_else(|e| e.into_inner());
     loop {
@@ -152,22 +172,33 @@ fn run(rx: Receiver<Msg>, mut w: Box<dyn Write + Send>, m: Arc<Mutex<Machine>>, 
                 if l.starts_with('<') {
                     lock().status = l;
                 } else if l == "ok" || l.starts_with("error") {
-                    let (_, from_job) = inflight.pop_front().unwrap_or_default();
+                    let (_, n, text) = inflight.pop_front().unwrap_or_default();
                     let mut st = lock();
-                    if from_job && let Some((done, _)) = st.progress.as_mut() {
-                        *done += 1;
+                    if n > 0 {
+                        taken = n;
+                        if let Some((done, _)) = st.progress.as_mut() {
+                            *done += 1;
+                        }
                     }
                     if l != "ok" {
                         st.note(format!("{l} (job stopped)"));
-                        if from_job {
+                        if n > 0 {
                             job.clear();
+                            st.progress = None;
+                            st.stopped_at = Some(n);
+                            st.alerts.push(format!("{l} at program line {n}: {text}. The job stopped; fix that line's cause, then resume from line {n}."));
                         }
                     }
                 } else {
-                    if l.starts_with("ALARM") {
+                    let mut st = lock();
+                    if l.starts_with("ALARM") && st.progress.is_some() {
                         job.clear();
+                        st.progress = None;
+                        let from = taken.saturating_sub(PLANNER).max(1);
+                        st.stopped_at = Some(from);
+                        st.alerts.push(format!("{l} during the job: the controller had taken up to program line {taken}; motion runs up to {PLANNER} lines behind, so resume from line {from}."));
                     }
-                    lock().note(l);
+                    st.note(l);
                 }
             }
             Ok(Msg::Gone(e)) => {
@@ -176,13 +207,25 @@ fn run(rx: Receiver<Msg>, mut w: Box<dyn Write + Send>, m: Arc<Mutex<Machine>>, 
                 st.note(format!("disconnected: {e}"));
                 return;
             }
-            Ok(Msg::Send(l)) => manual.push_back(l),
+            Ok(Msg::Send(l)) => manual.push_back((0, l)),
             Ok(Msg::Stream(lines)) => {
-                lock().progress = Some((0, lines.len()));
+                let mut st = lock();
+                (st.progress, st.stopped_at) = (Some((0, lines.len())), None);
                 job = lines.into();
             }
             Ok(Msg::Realtime(b)) => {
                 let _ = w.write_all(&[b]);
+                let mut st = lock();
+                if st.progress.is_some() && (b == b'!' || b == 0x18) {
+                    let from = taken.saturating_sub(PLANNER).max(1);
+                    if b == b'!' {
+                        st.alerts.push(format!("held at about program line {taken} (the controller had taken that far)"));
+                    } else {
+                        st.stopped_at = Some(from);
+                        st.alerts.push(format!("stopped at about program line {taken}; motion runs up to {PLANNER} lines behind, so resume from line {from}"));
+                    }
+                }
+                drop(st);
                 if b == 0x18 {
                     // the controller drops its buffer on reset
                     job.clear();
@@ -200,9 +243,9 @@ fn run(rx: Receiver<Msg>, mut w: Box<dyn Write + Send>, m: Arc<Mutex<Machine>>, 
         }
         // Fill the controller's receive buffer, typed lines first.
         loop {
-            let used: usize = inflight.iter().map(|(n, _)| n).sum();
+            let used: usize = inflight.iter().map(|(n, _, _)| n).sum();
             let (q, from_job) = if manual.is_empty() { (&mut job, true) } else { (&mut manual, false) };
-            let Some(line) = q.front() else { break };
+            let Some((num, line)) = q.front() else { break };
             let n = line.len() + 1;
             if used + n > rx_buffer && !inflight.is_empty() {
                 break;
@@ -214,7 +257,7 @@ fn run(rx: Receiver<Msg>, mut w: Box<dyn Write + Send>, m: Arc<Mutex<Machine>>, 
             if !from_job {
                 lock().note(format!("> {line}"));
             }
-            inflight.push_back((n, from_job));
+            inflight.push_back((n, *num, line.clone()));
             q.pop_front();
         }
         let mut st = lock();
@@ -225,6 +268,116 @@ fn run(rx: Receiver<Msg>, mut w: Box<dyn Write + Send>, m: Arc<Mutex<Machine>>, 
             st.note(format!("job done: {total} lines"));
         }
     }
+}
+
+/// The program from line `from` (1-based) on, with a safe way in: the modes, feed and spindle
+/// the lines before it set, up to the highest Z they reached, over to where they left the
+/// tool, down at the last plunge feed, then the rest.
+pub fn resume_from(gcode: &str, from: usize) -> Result<String, String> {
+    let lines: Vec<&str> = gcode.lines().collect();
+    if from < 1 || from > lines.len() {
+        return Err(format!("line {from} is not in the program (1 to {})", lines.len()));
+    }
+    let mut modes = std::collections::BTreeMap::<u8, String>::new(); // group -> word
+    let (mut pos, mut top, mut feed, mut plunge, mut speed) = ([None::<f64>; 3], None::<f64>, None::<f64>, None::<f64>, None::<f64>);
+    for (i, l) in lines[..from - 1].iter().enumerate() {
+        let words = words(l);
+        let mut moved = [None; 3];
+        for (c, v) in &words {
+            match c {
+                'G' => {
+                    let g = *v;
+                    let group = match g as u32 {
+                        20 | 21 => 0,
+                        90 | 91 => 1,
+                        54..=59 => 2,
+                        17..=19 => 3,
+                        _ => continue,
+                    };
+                    if g == 91.0 {
+                        return Err(format!("line {} switches to relative moves (G91): resume by hand", i + 1));
+                    }
+                    modes.insert(group, format!("G{g}"));
+                }
+                'M' if matches!(*v as u32, 3..=5) => _ = modes.insert(4, format!("M{v}")),
+                'M' if matches!(*v as u32, 7..=9) => _ = modes.insert(5, format!("M{v}")),
+                'F' => feed = Some(*v),
+                'S' => speed = Some(*v),
+                'X' => moved[0] = Some(*v),
+                'Y' => moved[1] = Some(*v),
+                'Z' => moved[2] = Some(*v),
+                _ => {}
+            }
+        }
+        if let (Some(z), Some(was)) = (moved[2], pos[2])
+            && z < was
+            && words.iter().any(|(c, v)| *c == 'G' && *v == 1.0)
+        {
+            plunge = feed;
+        }
+        for k in 0..3 {
+            pos[k] = moved[k].or(pos[k]);
+        }
+        top = moved[2].map(|z| top.map_or(z, |t: f64| t.max(z))).or(top);
+    }
+    let mut out = format!("(resume from line {from})\n");
+    let head: Vec<&String> = modes.range(0..4).map(|(_, w)| w).collect();
+    if !head.is_empty() {
+        out += &format!("{}\n", head.iter().map(|w| w.as_str()).collect::<Vec<_>>().join(" "));
+    }
+    if let Some(t) = top {
+        out += &format!("G0 Z{t}\n");
+    }
+    if let (Some(x), Some(y)) = (pos[0], pos[1]) {
+        out += &format!("G0 X{x} Y{y}\n");
+    }
+    if let Some(m) = modes.get(&4).filter(|m| *m != "M5") {
+        out += &format!("{}{m}\nG4 P3\n", speed.map_or(String::new(), |s| format!("S{s} ")));
+    }
+    if let Some(m) = modes.get(&5) {
+        out += &format!("{m}\n");
+    }
+    if let Some(z) = pos[2].filter(|z| top.is_some_and(|t| z < &t)) {
+        out += &format!("G1 Z{z} F{}\n", plunge.or(feed).ok_or("no feed set before that line")?);
+    }
+    if let Some(f) = feed {
+        out += &format!("F{f}\n");
+    }
+    for l in &lines[from - 1..] {
+        out += l;
+        out += "\n";
+    }
+    Ok(out)
+}
+
+/// A G-code line's words, comments left out: ('G', 1.0), ('X', 5.0)...
+fn words(line: &str) -> Vec<(char, f64)> {
+    let mut clean = String::new();
+    let mut paren = false;
+    for c in line.chars() {
+        match c {
+            ';' if !paren => break,
+            '(' => paren = true,
+            ')' => paren = false,
+            c if !paren && !c.is_whitespace() => clean.push(c.to_ascii_uppercase()),
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    let mut it = clean.chars().peekable();
+    while let Some(c) = it.next() {
+        if c.is_ascii_alphabetic() {
+            let mut n = String::new();
+            while let Some(&d) = it.peek().filter(|d| d.is_ascii_digit() || **d == '.' || **d == '-' || **d == '+') {
+                n.push(d);
+                it.next();
+            }
+            if let Ok(v) = n.parse() {
+                out.push((c, v));
+            }
+        }
+    }
+    out
 }
 
 /// Load a job into gSender (Remote Mode on, at `host` or host:port, port 8000 by default): the
@@ -267,6 +420,10 @@ pub struct GState {
     /// The controller's state: Idle, Run, Hold, Alarm…
     pub active: String,
     pub error: Option<String>,
+    /// Lines of the job gSender has had acknowledged, from its sender status.
+    pub received: u64,
+    /// Errors and alarms gSender's machine reported, with how far the job had got.
+    pub alerts: Vec<String>,
 }
 
 impl GState {
@@ -409,6 +566,14 @@ fn engine_io(msg: &str, state: &Mutex<GState>) -> Vec<String> {
         "serialport:open" => return vec![r#"42["list"]"#.into()],
         "serialport:close" => (g.port, g.workflow) = (None, "idle".into()),
         "workflow:state" => g.workflow = arg(1).as_str().unwrap_or("idle").to_string(),
+        "sender:status" => g.received = arg(1).get("received").and_then(|r| r.as_u64()).unwrap_or(g.received),
+        "serialport:read" => {
+            let l = arg(1).as_str().unwrap_or("").trim().to_string();
+            if (l.starts_with("error") || l.starts_with("ALARM")) && g.workflow != "idle" {
+                let at = g.received;
+                g.alerts.push(format!("gSender: {l} after job line {at} (the controller had taken {at} lines). Resume in gSender with Start from line, a few lines before {}.", at + 1));
+            }
+        }
         "controller:state" => g.active = arg(2).pointer("/status/activeState").and_then(|a| a.as_str()).unwrap_or("").to_string(),
         _ => {}
     }
@@ -511,6 +676,67 @@ mod tests {
 
     /// A fake gSender: the watch joins, lists ports, attaches to the open one, and follows the
     /// job's state; a running job is not idle, a finished one is.
+    /// An error mid-job names the program line that caused it, counted as in the file (comments
+    /// and all), also when the job was resumed from a line.
+    #[test]
+    fn errors_name_the_program_line() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let fake = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut s, _) = listener.accept().unwrap();
+                let (mut acc, mut buf) = (Vec::new(), [0u8; 256]);
+                'conn: loop {
+                    let n = s.read(&mut buf).unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    acc.extend(buf[..n].iter().filter(|&&b| b != b'?'));
+                    while let Some(i) = acc.iter().position(|&b| b == b'\n') {
+                        let l: Vec<u8> = acc.drain(..=i).collect();
+                        let bad = l.starts_with(b"G1 X5");
+                        s.write_all(if bad { b"error:20\n" } else { b"ok\n" }).unwrap();
+                        if bad {
+                            break 'conn; // the job stops there: next connection
+                        }
+                    }
+                }
+            }
+        });
+        let job = "(T1)\nG21 G90\nG0 Z5\nS1000 M3\n\nG1 Z-1 F100\nG1 X5\nG1 X9\n";
+        for resumed in [false, true] {
+            let link = Link::open(&Target::Tcp(addr.clone()), 127).unwrap();
+            if resumed {
+                link.stream_from(job, 7).unwrap();
+            } else {
+                link.stream(job);
+            }
+            let t = Instant::now();
+            loop {
+                let m = link.machine.lock().unwrap();
+                if let Some(a) = m.alerts.first() {
+                    assert!(a.starts_with("error:20 at program line 7: G1 X5"), "{a}");
+                    assert_eq!(m.stopped_at, Some(7));
+                    break;
+                }
+                assert!(t.elapsed() < Duration::from_secs(3), "no alert (resumed {resumed}): {:?}", m.log);
+                drop(m);
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        fake.join().unwrap();
+    }
+
+    /// Resuming puts back the modes, climbs, goes over, spins up and plunges before going on.
+    #[test]
+    fn resumes_from_a_line() {
+        let g = "(T1)\nG21 G90 G54\nG0 Z5\nS12000 M3\nG0 X1 Y1\nG1 Z-1 F100\nG1 X5 F300 ; cut\nG1 X9\nG0 Z5\nM5\n";
+        let r = resume_from(g, 8).unwrap();
+        assert_eq!(r, "(resume from line 8)\nG21 G90 G54\nG0 Z5\nG0 X5 Y1\nS12000 M3\nG4 P3\nG1 Z-1 F100\nF300\nG1 X9\nG0 Z5\nM5\n");
+        assert!(resume_from(g, 99).is_err());
+        assert!(resume_from("G91\nG1 X1\n", 2).is_err());
+    }
+
     #[test]
     fn watches_gsender() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
