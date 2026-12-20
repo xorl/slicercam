@@ -672,7 +672,7 @@ impl App {
                 ui.weak(format!("{f}"));
             }
             let kit = self.kit();
-            let covered = kit.tools.iter().flat_map(|t| &t.cutting).any(|c| c.material == crate::tools::ANY || c.material.eq_ignore_ascii_case(self.material.trim()));
+            let covered = kit.tools.iter().flat_map(|t| &t.cutting).any(|c| c.material == crate::tools::ANY || crate::tools::same_material(&c.material, &self.material));
             if !self.material.trim().is_empty() && !kit.tools.is_empty() && !covered {
                 ui.colored_label(theme::WARN, "No tool has cutting data for this material: operations need every number set.");
             }

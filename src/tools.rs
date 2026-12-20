@@ -69,15 +69,25 @@ impl Tool {
             OpKind::Finish => &[OpKind::Rough],
             _ => &[],
         };
-        let pick = |mat: &str| {
-            let of = |c: &&Cutting| if mat == ANY { c.material == ANY } else { c.material.eq_ignore_ascii_case(mat) };
+        // exact names first, then a row for the same alloy under another name ("6061 Dry" for
+        // "6061 Aluminium"), then the any-material rows
+        let pick = |mat: &str, loose: bool| {
+            let of = |c: &&Cutting| {
+                if mat == ANY {
+                    c.material == ANY
+                } else if loose {
+                    c.material != ANY && same_material(&c.material, mat)
+                } else {
+                    c.material.eq_ignore_ascii_case(mat)
+                }
+            };
             let mut own = self.cutting.iter().filter(of).find(|c| c.op == Some(op));
             for &k in kin {
                 own = own.or_else(|| self.cutting.iter().filter(of).find(|c| c.op == Some(k)));
             }
             own.or_else(|| self.cutting.iter().filter(of).find(|c| c.op.is_none()))
         };
-        let row = pick(m).or_else(|| pick(ANY))?;
+        let row = pick(m, false).or_else(|| pick(m, true)).or_else(|| pick(ANY, false))?;
         // Raster roughing meets the material like a slot (the first row is full width): an
         // adaptive row's thin stepover is the wrong fit, the tool's slotting row the right one.
         if matches!(op, OpKind::Rough | OpKind::Bore)
@@ -89,6 +99,25 @@ impl Tool {
         }
         Some(row)
     }
+}
+
+/// Whether two material names mean the same stock: the same name, or the same alloy number
+/// ("6061 Dry", "6061-T6" and "Aluminium 6061" are all 6061). Cutting data from tool makers
+/// and imported libraries rarely spells a material the way the job does.
+pub fn same_material(a: &str, b: &str) -> bool {
+    let (a, b) = (a.trim(), b.trim());
+    if a.eq_ignore_ascii_case(b) {
+        return true;
+    }
+    // alloy numbers: words that start with three or more digits, read up to the first non-digit
+    let codes = |s: &str| -> Vec<String> {
+        s.split(|c: char| !c.is_ascii_alphanumeric())
+            .map(|w| w.chars().take_while(char::is_ascii_digit).collect::<String>())
+            .filter(|d| d.len() >= 3)
+            .collect()
+    };
+    let ca = codes(a);
+    !ca.is_empty() && codes(b).iter().any(|d| ca.contains(d))
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -244,11 +273,11 @@ pub fn resolve(m: &Machine, material: &str, ops: &[Op]) -> Result<Vec<Pass>, Str
 /// was chosen and why.
 pub fn auto_ops(m: &Machine, material: &str, part: &[Tri], avoid: &[Tri], setup: &Setup) -> Result<(Vec<Op>, Vec<String>), String> {
     let known = m.materials();
-    let listed = if known.is_empty() { "none yet: add cutting data on the Tools tab".to_string() } else { known.join(", ") };
+    let listed = if known.is_empty() { "none yet: add cutting data in the tool library".to_string() } else { known.join(", ") };
     if material.trim().is_empty() {
         return Err(format!("choose a material first; {}'s tools have data for: {listed}", m.name));
     }
-    if !known.iter().any(|k| k.eq_ignore_ascii_case(material.trim())) && !m.tools.iter().flat_map(|t| &t.cutting).any(|c| c.material == ANY) {
+    if !known.iter().any(|k| same_material(k, material)) && !m.tools.iter().flat_map(|t| &t.cutting).any(|c| c.material == ANY) {
         return Err(format!("no tool on {} has data for {material}; it has data for: {listed}", m.name));
     }
     let depth = -setup.floor;
@@ -613,6 +642,20 @@ fn camcraft(r: &Value) -> Option<Tool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn matches_materials_by_alloy() {
+        assert!(same_material("6061 Dry", "6061 Aluminium"));
+        assert!(same_material("6061-T6", "Aluminium 6061"));
+        assert!(same_material("mdf", "MDF"));
+        assert!(!same_material("6061 Aluminium", "7075 Aluminium"));
+        assert!(!same_material("Oak", "Walnut"));
+        // an exact row still wins over a same-alloy one
+        let row = |m: &str, feed| Cutting { material: m.into(), op: Some(OpKind::Rough), feed, rpm: 1.0, ..Default::default() };
+        let t = Tool { cutting: vec![row("6061 Dry", 1.0), row("6061 Aluminium", 2.0)], ..Default::default() };
+        assert_eq!(t.cutting_for("6061 Aluminium", OpKind::Rough).map(|c| c.feed), Some(2.0));
+        assert_eq!(t.cutting_for("6061-T6", OpKind::Rough).map(|c| c.feed), Some(1.0));
+    }
 
     #[test]
     fn imports_fusion_and_camcraft() {

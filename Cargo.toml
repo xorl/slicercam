@@ -14,7 +14,7 @@ solidcraft-engine = { git = "https://github.com/tangency-labs/solidcraft", rev =
 solidcraft-engine-app = { git = "https://github.com/tangency-labs/solidcraft", rev = "2e34587e1c246dbce92b509ae07a7022344798c8" }
 cad-mesh = { git = "https://github.com/tangency-labs/solidcraft", rev = "2e34587e1c246dbce92b509ae07a7022344798c8" }
 cad-values = { git = "https://github.com/tangency-labs/solidcraft", rev = "2e34587e1c246dbce92b509ae07a7022344798c8" }
-eframe = { version = "0.37", default-features = false, features = ["default_fonts", "wgpu", "accesskit", "wayland", "x11"] }
+eframe = { version = "0.37", default-features = false, features = ["default_fonts", "clipboard", "wgpu", "accesskit", "wayland", "x11"] }
 egui = "0.37"
 egui-wgpu = "0.37"
 wgpu = { version = "30", default-features = false, features = ["std", "wgsl"] }
