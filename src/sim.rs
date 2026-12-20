@@ -293,12 +293,73 @@ pub struct ExportState {
     /// One file with M6 tool changes, or one file per tool.
     pub one_file: bool,
     pub chosen: Vec<bool>,
+    /// Files being written, shown in their own window until closed.
+    pub saving: Option<std::sync::Arc<std::sync::Mutex<Saving>>>,
 }
 
 impl Default for ExportState {
     fn default() -> Self {
-        ExportState { open: false, one_file: true, chosen: Vec::new() }
+        ExportState { open: false, one_file: true, chosen: Vec::new(), saving: None }
     }
+}
+
+/// G-code files being written in the background, and how far it has got.
+#[derive(Default)]
+pub struct Saving {
+    /// Bytes to write in all, and written so far.
+    pub total: u64,
+    pub done: u64,
+    /// The file being written now.
+    pub current: String,
+    pub saved: Vec<std::path::PathBuf>,
+    pub failed: Vec<String>,
+    pub finished: bool,
+    /// The outcome has gone to the log.
+    pub logged: bool,
+}
+
+/// Write `files` on a thread of their own, a piece at a time so the window can show how far it
+/// has got (a slow disk or network folder can take a while over a big program).
+fn start_saving(files: Vec<(std::path::PathBuf, String)>, ctx: &egui::Context) -> std::sync::Arc<std::sync::Mutex<Saving>> {
+    use std::io::Write;
+    let state = std::sync::Arc::new(std::sync::Mutex::new(Saving { total: files.iter().map(|f| f.1.len() as u64).sum(), ..Default::default() }));
+    let (st, ctx) = (state.clone(), ctx.clone());
+    std::thread::spawn(move || {
+        let set = |f: &mut dyn FnMut(&mut Saving)| {
+            if let Ok(mut s) = st.lock() {
+                f(&mut s);
+            }
+            ctx.request_repaint();
+        };
+        for (path, text) in files {
+            set(&mut |s| s.current = path.display().to_string());
+            let wrote = std::fs::File::create(&path).and_then(|mut file| {
+                for piece in text.as_bytes().chunks(256 * 1024) {
+                    file.write_all(piece)?;
+                    set(&mut |s| s.done += piece.len() as u64);
+                }
+                file.sync_all()
+            });
+            match wrote {
+                Ok(()) => set(&mut |s| s.saved.push(path.clone())),
+                Err(e) => set(&mut |s| s.failed.push(format!("{}: {e}", path.display()))),
+            }
+        }
+        set(&mut |s| (s.finished, s.current) = (true, String::new()));
+    });
+    state
+}
+
+/// Show `path` in the system's file browser, selected where it can be.
+fn reveal(path: &std::path::Path) {
+    let r = if cfg!(target_os = "windows") {
+        std::process::Command::new("explorer").arg(format!("/select,{}", path.display())).spawn()
+    } else if cfg!(target_os = "macos") {
+        std::process::Command::new("open").arg("-R").arg(path).spawn()
+    } else {
+        std::process::Command::new("xdg-open").arg(path.parent().unwrap_or(path)).spawn()
+    };
+    let _ = r;
 }
 
 fn time(min: f64) -> String {
@@ -450,7 +511,64 @@ impl App {
         }
     }
 
+    /// The files being saved: a bar while they are written, then what was saved, or not.
+    fn saving_window(&mut self, ctx: &egui::Context) {
+        let Some(t) = self.export.saving.clone() else { return };
+        let Ok(mut st) = t.lock() else { return };
+        if st.finished && !st.logged {
+            st.logged = true;
+            if !st.saved.is_empty() {
+                let names: Vec<String> = st.saved.iter().map(|p| p.display().to_string()).collect();
+                self.note = Some(format!("saved {}", names.join(", ")));
+            }
+            if !st.failed.is_empty() {
+                self.error = Some(format!("Could not save {}", st.failed.join("; ")));
+            }
+        }
+        let mut close = false;
+        egui::Window::new("Saving G-code").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+            ui.set_width(520.0);
+            let mb = |b: u64| b as f64 / 1e6;
+            if !st.finished {
+                ui.label(format!("Writing {}", st.current));
+                ui.add(egui::ProgressBar::new(st.done as f32 / st.total.max(1) as f32).show_percentage());
+                ui.small(format!("{:.1} of {:.1} MB", mb(st.done), mb(st.total)));
+                return;
+            }
+            if st.failed.is_empty() {
+                ui.label(format!("Saved {} {} ({:.1} MB):", st.saved.len(), if st.saved.len() == 1 { "file" } else { "files" }, mb(st.total)));
+            } else {
+                ui.colored_label(theme::err(), format!("{} of {} files could not be saved:", st.failed.len(), st.failed.len() + st.saved.len()));
+                for f in &st.failed {
+                    ui.colored_label(theme::err(), f);
+                }
+                if !st.saved.is_empty() {
+                    ui.label("Saved:");
+                }
+            }
+            for p in &st.saved {
+                ui.monospace(p.display().to_string());
+            }
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if let Some(first) = st.saved.first()
+                    && theme::primary(ui, true, "Show in folder").clicked()
+                {
+                    reveal(first);
+                }
+                if ui.button("Close").clicked() {
+                    close = true;
+                }
+            });
+        });
+        drop(st);
+        if close {
+            self.export.saving = None;
+        }
+    }
+
     pub(crate) fn export_window(&mut self, ctx: &egui::Context) {
+        self.saving_window(ctx);
         if !self.export.open {
             return;
         }
@@ -500,22 +618,19 @@ impl App {
         if save {
             if self.export.one_file {
                 if let Some(path) = rfd::FileDialog::new().add_filter("G-code", &["nc", "gcode", "ngc"]).set_file_name(format!("{name}.nc")).save_file() {
-                    self.note = Some(match std::fs::write(&path, &s.m6) {
-                        Ok(()) => format!("saved {}", path.display()),
-                        Err(e) => format!("Could not save: {e}"),
-                    });
+                    self.export.saving = Some(start_saving(vec![(path, s.m6.clone())], ctx));
                     open = false;
                 }
-            } else if let Some(dir) = rfd::FileDialog::new().pick_folder() {
-                let mut n = 0;
-                for (i, (tool, g)) in s.split.iter().enumerate().filter(|(i, _)| self.export.chosen[*i]) {
-                    let safe: String = tool.chars().map(|c| if c.is_alphanumeric() { c } else { '_' }).collect();
-                    match std::fs::write(dir.join(format!("{name}_T{}_{safe}.nc", i + 1)), g) {
-                        Ok(()) => n += 1,
-                        Err(e) => self.error = Some(format!("Could not save: {e}")),
-                    }
-                }
-                self.note = Some(format!("saved {n} programs in {}", dir.display()));
+            } else if !self.export.chosen.iter().any(|c| *c) {
+                self.error = Some("Tick at least one tool run to save".into());
+            } else if let Some(path) = rfd::FileDialog::new().add_filter("G-code", &["nc", "gcode", "ngc"]).set_file_name(format!("{name}.nc")).save_file() {
+                // A file name, not a folder: Windows' folder picker gives nothing back for some
+                // places (libraries, some Quick access entries). Each program goes beside it.
+                let dir = path.parent().map(|d| d.to_path_buf()).unwrap_or_default();
+                let stem = path.file_stem().map_or(name.clone(), |s| s.to_string_lossy().into_owned());
+                let ext = path.extension().map_or("nc".to_string(), |e| e.to_string_lossy().into_owned());
+                let files: Vec<(std::path::PathBuf, String)> = s.split.iter().enumerate().filter(|(i, _)| self.export.chosen[*i]).map(|(i, (tool, g))| (dir.join(format!("{stem}_T{}_{}.{ext}", i + 1, short(tool))), g.clone())).collect();
+                self.export.saving = Some(start_saving(files, ctx));
                 open = false;
             }
         }
@@ -524,6 +639,21 @@ impl App {
         }
         self.export.open = open;
     }
+}
+
+/// A tool run's name made fit for a file name: letters and digits, the rest as single
+/// underscores, at most 40 long (tool names run long and Windows paths stop at 260).
+fn short(tool: &str) -> String {
+    let mut out = String::new();
+    for c in tool.chars() {
+        if c.is_ascii_alphanumeric() {
+            out.push(c);
+        } else if !out.ends_with('_') && !out.is_empty() {
+            out.push('_');
+        }
+    }
+    let cut: String = out.chars().take(40).collect();
+    cut.trim_end_matches('_').to_string()
 }
 
 #[cfg(test)]
@@ -554,6 +684,37 @@ mod tests {
             plunge: 100.0,
             rpm: 1000.0,
         }
+    }
+
+    /// Saving writes every file whole, counts every byte, and names a file it could not write.
+    #[test]
+    fn saves_in_the_background() {
+        let dir = std::env::temp_dir().join(format!("slicercam-save-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let big = "G1X1\n".repeat(200_000);
+        let files = vec![(dir.join("a.nc"), big.clone()), (dir.join("b.nc"), "M30\n".to_string()), (dir.join("missing").join("c.nc"), "M30\n".to_string())];
+        let st = start_saving(files, &egui::Context::default());
+        for _ in 0..500 {
+            if st.lock().unwrap().finished {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let s = st.lock().unwrap();
+        assert!(s.finished, "never finished");
+        assert_eq!(s.saved, vec![dir.join("a.nc"), dir.join("b.nc")]);
+        assert_eq!(s.failed.len(), 1, "{:?}", s.failed);
+        assert!(s.failed[0].contains("c.nc"));
+        assert_eq!(std::fs::read_to_string(dir.join("a.nc")).unwrap(), big);
+        assert_eq!(s.done, s.total - 4, "the failed file's bytes are not counted as written");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Long tool names come out short and plain.
+    #[test]
+    fn file_names_from_tool_names() {
+        assert_eq!(short("Side A: SHARPRO 1/8\" (3.175mm) O-Flute (Upcut) Single Flute End Mill, Polished Carbide"), "Side_A_SHARPRO_1_8_3_175mm_O_Flute_Upcut");
+        assert_eq!(short("6mm flat"), "6mm_flat");
     }
 
     /// A rapid between two clear points that dips through standing stock in between is a crash.
