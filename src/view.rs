@@ -160,9 +160,9 @@ pub fn box_lines(lo: [f64; 3], hi: [f64; 3]) -> Vec<Vec<Vec3>> {
     out
 }
 
-/// Slicer-preview colour for a layer: blue at the top through orange at the bottom.
+/// Slicer-preview colour for a layer: teal at the top through amber at the bottom.
 pub fn layer_color(layer: u32, layers: u32) -> Rgb {
     let t = layer as f64 / f64::from(layers.max(1));
     let mix = |a: f64, b: f64| (a + (b - a) * t) as u8;
-    Rgb(mix(70.0, 250.0), mix(150.0, 150.0), mix(250.0, 40.0))
+    Rgb(mix(40.0, 240.0), mix(180.0, 150.0), mix(170.0, 40.0))
 }

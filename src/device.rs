@@ -374,7 +374,7 @@ impl App {
         ui.separator();
         for (page, icon, label) in [
             (Page::Control, Icon::Move, "Control"),
-            (Page::Wizard, Icon::Setup, "Setup wizard"),
+            (Page::Wizard, Icon::Setup, "Zeroing guide"),
             (Page::Camera, Icon::Camera, "Camera"),
             (Page::Diagnostics, Icon::Log, "Diagnostics"),
             (Page::Firmware, Icon::Gear, "Firmware settings"),
@@ -656,7 +656,7 @@ impl App {
                 }
             }
             if pos.is_some() {
-                scene.meshes.push(SceneMesh::solid(Arc::new(crate::sim::tool_mesh(p, 3.175, 40.0)), Rgb(60, 90, 200)));
+                scene.meshes.push(SceneMesh::solid(Arc::new(crate::sim::tool_mesh(p, 3.175, 40.0)), Rgb(52, 150, 142)));
             }
             let bounds = Bounds { min: view::v([0.0, 0.0, -sz]), max: view::v([sx, sy, 20.0]) };
             self.dev.view.set_scene(&scene, bounds, std::mem::take(&mut self.dev.fit));
@@ -664,7 +664,7 @@ impl App {
         let rect = ui.available_rect_before_wrap();
         self.dev.view.ui(ui);
         if self.sliced.is_none() {
-            ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, "Calculate a job on the CAM tab to see it here", egui::FontId::proportional(14.0), theme::muted());
+            ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, "Calculate a job on the Plan tab to see it here", egui::FontId::proportional(14.0), theme::muted());
         }
         // camera inset
         if let Some(t) = self.dev.stream.as_ref().and_then(|s| s.texture.as_ref())
@@ -733,8 +733,8 @@ impl App {
                 }
             }
             (None, None) => {
-                ui.weak("Calculate a job on the CAM tab first.");
-                if ui.button("Go to CAM").clicked() {
+                ui.weak("Calculate a job on the Plan tab first.");
+                if ui.button("Go to Plan").clicked() {
                     self.tab = Tab::Cam;
                 }
             }
@@ -836,7 +836,7 @@ impl App {
                         }
                     }
                     None => {
-                        ui.weak("Calculate a job on the CAM tab first.");
+                        ui.weak("Calculate a job on the Plan tab first.");
                     }
                 }
             }

@@ -263,7 +263,7 @@ impl App {
             if theme::icon_button(ui, Icon::Up, "Back to operations").clicked() {
                 self.exit_preview();
             }
-            ui.heading("Preview");
+            ui.heading("Simulation");
         });
         let Some(s) = &self.sliced else {
             ui.label("Calculate the operations to preview them.");

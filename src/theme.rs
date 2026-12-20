@@ -1,7 +1,7 @@
-//! Look and feel: a light workspace with one blue accent, picture cards for choices, and icons
-//! drawn here with the painter (no image assets, all our own).
+//! Look and feel: a light workspace with one teal accent (the app icon's), picture cards for
+//! choices, and filled two-tone icons drawn here with the painter (no image assets, all our own).
 
-use egui::{Color32, CornerRadius, Pos2, Rect, Response, Sense, Shape, Stroke, StrokeKind, Ui, Vec2, pos2, vec2};
+use egui::{Color32, CornerRadius, Pos2, Rect, Response, Sense, Shape, Stroke, StrokeKind, Ui, pos2, vec2};
 
 /// The colours of a theme.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -41,12 +41,12 @@ const LIGHT: Palette = Palette {
     panel: hex(0xffffff),
     field: hex(0xf6f7f9),
     widget: hex(0xf2f3f6),
-    hover: hex(0xe8ecf4),
+    hover: hex(0xe6eeee),
     line: hex(0xdee0e5),
-    ink: hex(0x26282e),
-    muted: hex(0x787c86),
-    accent: hex(0x1c74e8),
-    accent_soft: hex(0xe0ecfc),
+    ink: hex(0x22262c),
+    muted: hex(0x737a84),
+    accent: hex(0x0b8077),
+    accent_soft: hex(0xd9f0ee),
     on_accent: hex(0xffffff),
     ok: hex(0x1e9650),
     warn: hex(0xc47800),
@@ -64,7 +64,7 @@ pub const THEMES: &[(&str, &str, Palette)] = &[
     (
         "dark",
         "Default dark",
-        Palette { dark: true, panel: hex(0x1b1b1b), field: hex(0x0a0a0a), widget: hex(0x3c3c3c), hover: hex(0x464646), line: hex(0x3c3c3c), ink: hex(0xdcdcdc), muted: hex(0x8c9099), accent: hex(0x1c74e8), accent_soft: hex(0x223a5c), on_accent: hex(0xffffff), ok: hex(0x3cc878), warn: hex(0xe0a030), err: hex(0xe86060), view_top: hex(0x343538), view_bottom: hex(0x18191c) },
+        Palette { dark: true, panel: hex(0x1d2126), field: hex(0x15181c), widget: hex(0x2a2f37), hover: hex(0x343a44), line: hex(0x333943), ink: hex(0xdfe4ea), muted: hex(0x8e98a5), accent: hex(0x3ad1c5), accent_soft: hex(0x1d3e3d), on_accent: hex(0x10201f), ok: hex(0x3cc878), warn: hex(0xe0a030), err: hex(0xe86060), view_top: hex(0x2e333b), view_bottom: hex(0x16191e) },
     ),
     (
         "tokyonight",
@@ -265,25 +265,25 @@ pub fn card(ui: &mut Ui, icon: Icon, title: &str, sub: &str, selected: bool, ena
     resp
 }
 
-/// A square icon button with a caption under it, for the tool rail.
-pub fn rail_button(ui: &mut Ui, icon: Icon, label: &str, on: bool, enabled: bool) -> Response {
-    let (rect, resp) = ui.allocate_exact_size(vec2(52.0, 46.0), if enabled { Sense::click() } else { Sense::hover() });
+/// A square icon-only button for the floating tool bar: tinted when its tool is open.
+pub fn bar_button(ui: &mut Ui, icon: Icon, hint: &str, on: bool, enabled: bool) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(34.0, 34.0), if enabled { Sense::click() } else { Sense::hover() });
     let p = ui.painter_at(rect);
     if on {
-        p.rect_filled(rect.shrink(2.0), 6.0, accent_soft());
+        p.rect_filled(rect, 8.0, accent_soft());
     } else if resp.hovered() && enabled {
-        p.rect_filled(rect.shrink(2.0), 6.0, or_light(Color32::from_rgb(238, 240, 244), |p| p.hover));
+        p.rect_filled(rect, 8.0, or_light(Color32::from_rgb(236, 240, 241), |p| p.hover));
     }
     let c = if !enabled {
-        or_light(Color32::from_gray(180), |p| p.line)
+        or_light(Color32::from_gray(185), |p| p.line)
     } else if on {
         accent()
     } else {
         ink()
     };
-    draw(&p, Rect::from_center_size(pos2(rect.center().x, rect.top() + 16.0), Vec2::splat(18.0)), icon, c);
-    p.text(pos2(rect.center().x, rect.bottom() - 9.0), egui::Align2::CENTER_CENTER, label, egui::FontId::proportional(10.0), c);
-    resp.on_hover_text(label)
+    let tone = if enabled { accent().gamma_multiply(0.55) } else { c.gamma_multiply(0.4) };
+    draw_toned(&p, rect.shrink(8.0), icon, c, tone);
+    resp.on_hover_text(hint)
 }
 
 /// A small icon-only button.
@@ -339,221 +339,251 @@ pub enum Icon {
     Stop,
 }
 
-/// Draws `icon` inside `r` in colour `c`.
+/// Draws `icon` inside `r`: the main shapes in `c` over a lighter tone of the accent.
 pub fn draw(p: &egui::Painter, r: Rect, icon: Icon, c: Color32) {
-    let s = Stroke::new((r.width() / 12.0).clamp(1.2, 3.0), c);
-    let at = |x: f32, y: f32| pos2(r.left() + x * r.width(), r.top() + y * r.height());
-    let line = |pts: &[(f32, f32)]| p.add(Shape::line(pts.iter().map(|&(x, y)| at(x, y)).collect(), s));
-    let poly = |pts: &[(f32, f32)], fill: Color32| p.add(Shape::convex_polygon(pts.iter().map(|&(x, y)| at(x, y)).collect(), fill, s));
-    let circle = |x: f32, y: f32, rad: f32| p.circle_stroke(at(x, y), rad * r.width(), s);
-    let dim = c.gamma_multiply(0.35);
-    // An isometric slab: the stock most job pictures sit on.
-    let slab = |fill: Color32| {
-        poly(&[(0.05, 0.62), (0.5, 0.40), (0.95, 0.62), (0.5, 0.84)], fill);
-        line(&[(0.05, 0.62), (0.05, 0.74), (0.5, 0.96), (0.95, 0.74), (0.95, 0.62)]);
-        line(&[(0.5, 0.84), (0.5, 0.96)]);
+    draw_toned(p, r, icon, c, accent().gamma_multiply(0.55));
+}
+
+/// Draws `icon` inside `r`, SlicerCam's own style: filled, rounded shapes in two tones, the main
+/// ones in `c` and the rest in `tone`.
+pub fn draw_toned(p: &egui::Painter, r: Rect, icon: Icon, c: Color32, tone: Color32) {
+    use std::f32::consts::{PI, TAU};
+    let w = r.width();
+    let at = |x: f32, y: f32| pos2(r.left() + x * w, r.top() + y * r.height());
+    let bold = Stroke::new((w / 9.0).clamp(1.5, 3.5), c);
+    let thin = Stroke::new((w / 18.0).clamp(1.0, 2.0), c);
+    // a polyline with round ends and joins
+    let stroke_pts = |pts: Vec<Pos2>, s: Stroke| {
+        for q in &pts {
+            p.circle_filled(*q, s.width / 2.0, s.color);
+        }
+        p.add(Shape::line(pts, s));
+    };
+    let line_in = |pts: &[(f32, f32)], s: Stroke| stroke_pts(pts.iter().map(|&(x, y)| at(x, y)).collect(), s);
+    let line = |pts: &[(f32, f32)]| line_in(pts, bold);
+    let fill = |pts: &[(f32, f32)], col: Color32| {
+        p.add(Shape::convex_polygon(pts.iter().map(|&(x, y)| at(x, y)).collect(), col, Stroke::NONE));
+    };
+    let rr = |x0: f32, y0: f32, x1: f32, y1: f32, col: Color32| {
+        p.rect_filled(Rect::from_min_max(at(x0, y0), at(x1, y1)), (w * 0.08).max(1.0), col);
+    };
+    let disc = |x: f32, y: f32, rad: f32, col: Color32| {
+        p.circle_filled(at(x, y), rad * w, col);
+    };
+    let arc = |cx: f32, cy: f32, rad: f32, a0: f32, a1: f32| -> Vec<Pos2> { (0..=24).map(|i| a0 + (a1 - a0) * i as f32 / 24.0).map(|t| at(cx + rad * t.cos(), cy + rad * t.sin())).collect() };
+    // a solid arrowhead at (x, y) pointing along (dx, dy)
+    let head = |x: f32, y: f32, dx: f32, dy: f32, size: f32| {
+        let l = (dx * dx + dy * dy).sqrt().max(1e-6);
+        let (ux, uy) = (dx / l, dy / l);
+        fill(&[(x + ux * size, y + uy * size), (x - uy * size * 0.85, y + ux * size * 0.85), (x + uy * size * 0.85, y - ux * size * 0.85)], c);
+    };
+    // An isometric slab, the stock most job pictures sit on: its top in the tone, its sides solid.
+    let slab = || {
+        fill(&[(0.05, 0.62), (0.5, 0.40), (0.95, 0.62), (0.5, 0.84)], tone);
+        fill(&[(0.05, 0.62), (0.5, 0.84), (0.5, 0.96), (0.05, 0.74)], c.gamma_multiply(0.75));
+        fill(&[(0.5, 0.84), (0.95, 0.62), (0.95, 0.74), (0.5, 0.96)], c.gamma_multiply(0.5));
     };
     // A cutter coming down to (x, y).
     let cutter = |x: f32, y: f32| {
-        line(&[(x, y), (x, y - 0.32)]);
-        p.rect_stroke(Rect::from_min_max(at(x - 0.06, y - 0.52), at(x + 0.06, y - 0.32)), 1.0, s, StrokeKind::Middle);
+        rr(x - 0.035, y - 0.32, x + 0.035, y, c);
+        rr(x - 0.07, y - 0.54, x + 0.07, y - 0.3, c);
     };
     match icon {
         Icon::Home => {
-            line(&[(0.1, 0.5), (0.5, 0.12), (0.9, 0.5)]);
-            line(&[(0.22, 0.42), (0.22, 0.88), (0.78, 0.88), (0.78, 0.42)]);
+            fill(&[(0.06, 0.5), (0.5, 0.08), (0.94, 0.5)], c);
+            rr(0.18, 0.44, 0.82, 0.92, tone);
+            rr(0.41, 0.6, 0.59, 0.92, c);
         }
         Icon::Objects => {
-            for y in [0.22, 0.5, 0.78] {
-                line(&[(0.35, y), (0.9, y)]);
-                circle(0.15, y, 0.06);
+            for y in [0.08, 0.39, 0.7] {
+                rr(0.06, y, 0.3, y + 0.22, c);
+                rr(0.38, y + 0.03, 0.94, y + 0.19, tone);
             }
         }
-        Icon::Open | Icon::Plus => {
-            if icon == Icon::Open {
-                line(&[(0.1, 0.3), (0.1, 0.85), (0.9, 0.85), (0.9, 0.4), (0.5, 0.4), (0.4, 0.3), (0.1, 0.3)]);
-                line(&[(0.5, 0.52), (0.5, 0.75)]);
-                line(&[(0.39, 0.635), (0.61, 0.635)]);
-            } else {
-                line(&[(0.5, 0.15), (0.5, 0.85)]);
-                line(&[(0.15, 0.5), (0.85, 0.5)]);
-            }
+        Icon::Open => {
+            rr(0.06, 0.12, 0.46, 0.32, tone);
+            rr(0.06, 0.22, 0.94, 0.88, tone);
+            fill(&[(0.18, 0.42), (0.98, 0.42), (0.86, 0.88), (0.04, 0.88)], c);
+        }
+        Icon::Plus => {
+            rr(0.41, 0.1, 0.59, 0.9, c);
+            rr(0.1, 0.41, 0.9, 0.59, c);
         }
         Icon::Move => {
-            line(&[(0.5, 0.08), (0.5, 0.92)]);
-            line(&[(0.08, 0.5), (0.92, 0.5)]);
-            for (a, b, cc) in [((0.38, 0.2), (0.5, 0.08), (0.62, 0.2)), ((0.38, 0.8), (0.5, 0.92), (0.62, 0.8)), ((0.2, 0.38), (0.08, 0.5), (0.2, 0.62)), ((0.8, 0.38), (0.92, 0.5), (0.8, 0.62))] {
-                line(&[a, b, cc]);
-            }
+            disc(0.5, 0.5, 0.2, tone);
+            line(&[(0.5, 0.2), (0.5, 0.8)]);
+            line(&[(0.2, 0.5), (0.8, 0.5)]);
+            head(0.5, 0.2, 0.0, -1.0, 0.18);
+            head(0.5, 0.8, 0.0, 1.0, 0.18);
+            head(0.2, 0.5, -1.0, 0.0, 0.18);
+            head(0.8, 0.5, 1.0, 0.0, 0.18);
         }
         Icon::Rotate => {
-            let pts: Vec<Pos2> = (0..=24).map(|i| i as f32 / 24.0 * 4.9).map(|t| at(0.5 + 0.36 * t.cos(), 0.5 + 0.36 * t.sin())).collect();
-            p.add(Shape::line(pts, s));
-            line(&[(0.86, 0.22), (0.86, 0.5), (0.62, 0.42)]);
+            disc(0.5, 0.5, 0.15, tone);
+            let (a0, a1) = (0.45, TAU - 0.35);
+            stroke_pts(arc(0.5, 0.5, 0.36, a0, a1), bold);
+            // the arrow at the start, pointing back along the arc
+            let (x, y) = (0.5 + 0.36 * a0.cos(), 0.5 + 0.36 * a0.sin());
+            head(x, y, a0.sin(), -a0.cos(), 0.2);
         }
         Icon::Scale => {
-            p.rect_stroke(Rect::from_min_max(at(0.1, 0.45), at(0.55, 0.9)), 1.0, s, StrokeKind::Middle);
-            line(&[(0.4, 0.6), (0.9, 0.1)]);
-            line(&[(0.6, 0.1), (0.9, 0.1), (0.9, 0.4)]);
+            rr(0.06, 0.44, 0.56, 0.94, tone);
+            line(&[(0.34, 0.66), (0.74, 0.26)]);
+            head(0.74, 0.26, 1.0, -1.0, 0.2);
         }
         Icon::Mirror => {
-            p.add(Shape::dashed_line(&[at(0.5, 0.05), at(0.5, 0.95)], s, 3.0, 3.0));
-            poly(&[(0.1, 0.8), (0.4, 0.2), (0.4, 0.8)], dim);
-            line(&[(0.9, 0.8), (0.6, 0.2), (0.6, 0.8), (0.9, 0.8)]);
+            p.add(Shape::dashed_line(&[at(0.5, 0.04), at(0.5, 0.96)], thin, 2.5, 2.5));
+            fill(&[(0.08, 0.86), (0.4, 0.14), (0.4, 0.86)], tone);
+            fill(&[(0.92, 0.86), (0.6, 0.14), (0.6, 0.86)], c);
         }
         Icon::Array => {
-            for (x, y) in [(0.1, 0.1), (0.55, 0.1), (0.1, 0.55), (0.55, 0.55)] {
-                p.rect_stroke(Rect::from_min_size(at(x, y), Vec2::splat(r.width() * 0.35)), 1.0, s, StrokeKind::Middle);
-            }
+            rr(0.06, 0.06, 0.44, 0.44, c);
+            rr(0.56, 0.06, 0.94, 0.44, tone);
+            rr(0.06, 0.56, 0.44, 0.94, tone);
+            rr(0.56, 0.56, 0.94, 0.94, c);
         }
         Icon::Undo | Icon::Redo => {
             let m = |x: f32| if icon == Icon::Undo { x } else { 1.0 - x };
-            let pts: Vec<Pos2> = (0..=16).map(|i| std::f32::consts::PI * (1.0 - i as f32 / 16.0)).map(|t| at(m(0.55 + 0.3 * t.cos()), 0.6 - 0.3 * t.sin())).collect();
-            p.add(Shape::line(pts, s));
-            line(&[(m(0.12), 0.42), (m(0.25), 0.62), (m(0.42), 0.48)]);
+            let pts: Vec<Pos2> = (0..=20).map(|i| PI * (1.0 - i as f32 / 20.0)).map(|t| at(m(0.56 + 0.3 * t.cos()), 0.64 - 0.3 * t.sin())).collect();
+            stroke_pts(pts, bold);
+            disc(m(0.86), 0.66, 0.1, tone);
+            head(m(0.26), 0.64, 0.0, 1.0, 0.2);
         }
         Icon::Fit => {
-            for (a, b, cc) in [((0.1, 0.35), (0.1, 0.1), (0.35, 0.1)), ((0.65, 0.1), (0.9, 0.1), (0.9, 0.35)), ((0.9, 0.65), (0.9, 0.9), (0.65, 0.9)), ((0.35, 0.9), (0.1, 0.9), (0.1, 0.65))] {
+            rr(0.32, 0.32, 0.68, 0.68, tone);
+            for (a, b, cc) in [((0.08, 0.32), (0.08, 0.08), (0.32, 0.08)), ((0.68, 0.08), (0.92, 0.08), (0.92, 0.32)), ((0.92, 0.68), (0.92, 0.92), (0.68, 0.92)), ((0.32, 0.92), (0.08, 0.92), (0.08, 0.68))] {
                 line(&[a, b, cc]);
             }
         }
         Icon::Eye | Icon::EyeOff => {
-            let top: Vec<Pos2> = (0..=16).map(|i| i as f32 / 16.0).map(|t| at(0.05 + 0.9 * t, 0.5 - 0.3 * (std::f32::consts::PI * t).sin())).collect();
-            let bot: Vec<Pos2> = (0..=16).map(|i| i as f32 / 16.0).map(|t| at(0.05 + 0.9 * t, 0.5 + 0.3 * (std::f32::consts::PI * t).sin())).collect();
-            p.add(Shape::line(top, s));
-            p.add(Shape::line(bot, s));
-            circle(0.5, 0.5, 0.12);
+            let top: Vec<(f32, f32)> = (0..=16).map(|i| i as f32 / 16.0).map(|t| (0.04 + 0.92 * t, 0.5 - 0.32 * (PI * t).sin())).collect();
+            let bot: Vec<(f32, f32)> = (0..=16).rev().map(|i| i as f32 / 16.0).map(|t| (0.04 + 0.92 * t, 0.5 + 0.32 * (PI * t).sin())).collect();
+            fill(&[top.clone(), bot.clone()].concat(), tone);
+            line_in(&top, thin);
+            line_in(&bot, thin);
+            disc(0.5, 0.5, 0.15, c);
             if icon == Icon::EyeOff {
-                line(&[(0.1, 0.9), (0.9, 0.1)]);
+                line(&[(0.12, 0.88), (0.88, 0.12)]);
             }
         }
         Icon::Copy => {
-            p.rect_stroke(Rect::from_min_max(at(0.3, 0.3), at(0.9, 0.9)), 2.0, s, StrokeKind::Middle);
-            line(&[(0.15, 0.7), (0.1, 0.7), (0.1, 0.1), (0.7, 0.1), (0.7, 0.15)]);
+            rr(0.06, 0.06, 0.62, 0.62, tone);
+            rr(0.34, 0.34, 0.94, 0.94, c);
         }
         Icon::Trash => {
-            line(&[(0.1, 0.22), (0.9, 0.22)]);
-            line(&[(0.38, 0.22), (0.38, 0.1), (0.62, 0.1), (0.62, 0.22)]);
-            line(&[(0.2, 0.22), (0.27, 0.92), (0.73, 0.92), (0.8, 0.22)]);
+            rr(0.36, 0.04, 0.64, 0.2, c);
+            rr(0.08, 0.14, 0.92, 0.27, c);
+            fill(&[(0.18, 0.33), (0.82, 0.33), (0.74, 0.95), (0.26, 0.95)], tone);
+            line_in(&[(0.42, 0.46), (0.42, 0.82)], thin);
+            line_in(&[(0.58, 0.46), (0.58, 0.82)], thin);
         }
-        Icon::Up => {
-            line(&[(0.2, 0.62), (0.5, 0.32), (0.8, 0.62)]);
-        }
-        Icon::Down => {
-            line(&[(0.2, 0.38), (0.5, 0.68), (0.8, 0.38)]);
-        }
+        Icon::Up => line(&[(0.2, 0.64), (0.5, 0.32), (0.8, 0.64)]),
+        Icon::Down => line(&[(0.2, 0.36), (0.5, 0.68), (0.8, 0.36)]),
         Icon::Tools => {
-            line(&[(0.5, 0.05), (0.5, 0.45)]);
-            p.rect_stroke(Rect::from_min_max(at(0.36, 0.45), at(0.64, 0.95)), 1.0, s, StrokeKind::Middle);
-            line(&[(0.36, 0.6), (0.64, 0.7)]);
-            line(&[(0.36, 0.78), (0.64, 0.88)]);
+            rr(0.38, 0.04, 0.62, 0.42, c);
+            rr(0.33, 0.42, 0.67, 0.96, tone);
+            line_in(&[(0.36, 0.56), (0.64, 0.68)], bold);
+            line_in(&[(0.36, 0.76), (0.64, 0.88)], bold);
         }
-        Icon::Material => {
-            poly(&[(0.5, 0.1), (0.9, 0.3), (0.5, 0.5), (0.1, 0.3)], dim);
-            line(&[(0.1, 0.3), (0.1, 0.7), (0.5, 0.9), (0.9, 0.7), (0.9, 0.3)]);
-            line(&[(0.5, 0.5), (0.5, 0.9)]);
+        Icon::Material | Icon::Model3d => {
+            fill(&[(0.5, 0.08), (0.92, 0.3), (0.5, 0.52), (0.08, 0.3)], tone);
+            fill(&[(0.08, 0.3), (0.5, 0.52), (0.5, 0.94), (0.08, 0.72)], c);
+            fill(&[(0.5, 0.52), (0.92, 0.3), (0.92, 0.72), (0.5, 0.94)], c.gamma_multiply(0.7));
+            if icon == Icon::Model3d {
+                disc(0.5, 0.3, 0.09, c);
+            }
         }
         Icon::Log => {
-            p.rect_stroke(Rect::from_min_max(at(0.15, 0.08), at(0.85, 0.92)), 2.0, s, StrokeKind::Middle);
+            rr(0.12, 0.04, 0.88, 0.96, tone);
             for y in [0.3, 0.5, 0.7] {
                 line(&[(0.3, y), (0.7, y)]);
             }
         }
         Icon::Gear => {
-            circle(0.5, 0.5, 0.18);
             for i in 0..8 {
-                let t = i as f32 * std::f32::consts::TAU / 8.0;
-                line(&[(0.5 + 0.3 * t.cos(), 0.5 + 0.3 * t.sin()), (0.5 + 0.44 * t.cos(), 0.5 + 0.44 * t.sin())]);
+                let t = i as f32 * TAU / 8.0;
+                let (ux, uy, nx, ny) = (t.cos(), t.sin(), -t.sin(), t.cos());
+                fill(&[(0.5 + ux * 0.3 + nx * 0.1, 0.5 + uy * 0.3 + ny * 0.1), (0.5 + ux * 0.48 + nx * 0.075, 0.5 + uy * 0.48 + ny * 0.075), (0.5 + ux * 0.48 - nx * 0.075, 0.5 + uy * 0.48 - ny * 0.075), (0.5 + ux * 0.3 - nx * 0.1, 0.5 + uy * 0.3 - ny * 0.1)], c);
             }
-            circle(0.5, 0.5, 0.3);
+            disc(0.5, 0.5, 0.34, c);
+            disc(0.5, 0.5, 0.15, tone);
         }
         Icon::Camera => {
-            p.rect_stroke(Rect::from_min_max(at(0.08, 0.3), at(0.92, 0.85)), 3.0, s, StrokeKind::Middle);
-            line(&[(0.32, 0.3), (0.4, 0.16), (0.6, 0.16), (0.68, 0.3)]);
-            circle(0.5, 0.57, 0.16);
+            rr(0.3, 0.12, 0.7, 0.32, tone);
+            rr(0.06, 0.24, 0.94, 0.88, c);
+            disc(0.5, 0.56, 0.21, tone);
+            disc(0.5, 0.56, 0.09, c);
         }
         Icon::Face => {
-            slab(dim);
+            slab();
             for k in 0..4 {
                 let f = k as f32 * 0.11;
-                line(&[(0.18 + f, 0.56 - f * 0.5), (0.6 + f, 0.77 - f * 0.5)]);
+                line_in(&[(0.18 + f, 0.56 - f * 0.5), (0.6 + f, 0.77 - f * 0.5)], thin);
             }
             cutter(0.62, 0.5);
         }
         Icon::Pocket => {
-            slab(dim);
-            poly(&[(0.3, 0.62), (0.5, 0.52), (0.7, 0.62), (0.5, 0.72)], c.gamma_multiply(0.6));
-            line(&[(0.36, 0.62), (0.5, 0.555), (0.64, 0.62), (0.5, 0.685), (0.36, 0.62)]);
+            slab();
+            fill(&[(0.3, 0.62), (0.5, 0.52), (0.7, 0.62), (0.5, 0.72)], c.gamma_multiply(0.85));
             cutter(0.5, 0.6);
         }
         Icon::Contour => {
-            slab(dim);
-            line(&[(0.22, 0.62), (0.5, 0.48), (0.78, 0.62), (0.5, 0.76), (0.22, 0.62)]);
-            line(&[(0.15, 0.62), (0.5, 0.445), (0.85, 0.62), (0.5, 0.795), (0.15, 0.62)]);
+            slab();
+            line_in(&[(0.22, 0.62), (0.5, 0.48), (0.78, 0.62), (0.5, 0.76), (0.22, 0.62)], thin);
+            line_in(&[(0.15, 0.62), (0.5, 0.445), (0.85, 0.62), (0.5, 0.795), (0.15, 0.62)], thin);
             cutter(0.78, 0.6);
         }
         Icon::Surface => {
-            slab(dim);
+            slab();
             for k in 0..5 {
                 let f = k as f32 * 0.09;
-                let pts: Vec<Pos2> = (0..=12).map(|i| i as f32 / 12.0).map(|t| at(0.15 + f + 0.42 * t, 0.6 - f * 0.5 + 0.21 * t - 0.08 * (std::f32::consts::PI * t).sin())).collect();
-                p.add(Shape::line(pts, s));
+                let pts: Vec<(f32, f32)> = (0..=12).map(|i| i as f32 / 12.0).map(|t| (0.15 + f + 0.42 * t, 0.6 - f * 0.5 + 0.21 * t - 0.08 * (PI * t).sin())).collect();
+                line_in(&pts, thin);
             }
             cutter(0.55, 0.48);
         }
         Icon::Drill | Icon::Bore => {
-            slab(dim);
+            slab();
             for (x, y) in [(0.32, 0.62), (0.68, 0.62), (0.5, 0.53), (0.5, 0.71)] {
-                p.add(Shape::ellipse_stroke(at(x, y), vec2(r.width() * 0.07, r.height() * 0.035), s));
+                p.add(Shape::ellipse_filled(at(x, y), vec2(w * 0.07, r.height() * 0.035), c));
             }
             if icon == Icon::Bore {
-                let pts: Vec<Pos2> = (0..=30).map(|i| i as f32 / 30.0 * std::f32::consts::TAU * 2.0).map(|t| at(0.5 + 0.08 * t.cos(), 0.3 + 0.03 * t.sin() + t * 0.012)).collect();
-                p.add(Shape::line(pts, s));
+                let pts: Vec<Pos2> = (0..=30).map(|i| i as f32 / 30.0 * TAU * 2.0).map(|t| at(0.5 + 0.08 * t.cos(), 0.3 + 0.03 * t.sin() + t * 0.012)).collect();
+                stroke_pts(pts, thin);
             } else {
-                line(&[(0.5, 0.48), (0.45, 0.38), (0.45, 0.05)]);
-                line(&[(0.5, 0.48), (0.55, 0.38), (0.55, 0.05)]);
+                fill(&[(0.44, 0.05), (0.56, 0.05), (0.56, 0.38), (0.5, 0.48), (0.44, 0.38)], c);
             }
         }
         Icon::Chamfer => {
-            slab(dim);
-            line(&[(0.15, 0.62), (0.5, 0.44), (0.85, 0.62)]);
-            line(&[(0.42, 0.48), (0.5, 0.36), (0.58, 0.48)]);
-            line(&[(0.45, 0.42), (0.45, 0.06)]);
-            line(&[(0.55, 0.42), (0.55, 0.06)]);
+            slab();
+            line_in(&[(0.15, 0.62), (0.5, 0.44), (0.85, 0.62)], thin);
+            fill(&[(0.44, 0.06), (0.56, 0.06), (0.56, 0.4), (0.5, 0.48), (0.44, 0.4)], c);
         }
         Icon::Cutout => {
-            slab(dim);
-            poly(&[(0.3, 0.6), (0.5, 0.5), (0.7, 0.6), (0.5, 0.7)], c.gamma_multiply(0.7));
+            slab();
+            fill(&[(0.3, 0.6), (0.5, 0.5), (0.7, 0.6), (0.5, 0.7)], c);
             for (x, y) in [(0.4, 0.55), (0.6, 0.65)] {
-                p.circle_filled(at(x, y), r.width() * 0.025, c);
+                disc(x, y, 0.03, tone);
             }
             cutter(0.7, 0.58);
         }
-        Icon::Model3d => {
-            poly(&[(0.5, 0.08), (0.9, 0.28), (0.5, 0.48), (0.1, 0.28)], dim);
-            line(&[(0.1, 0.28), (0.1, 0.72), (0.5, 0.92), (0.9, 0.72), (0.9, 0.28)]);
-            line(&[(0.5, 0.48), (0.5, 0.92)]);
-            circle(0.5, 0.28, 0.08);
-        }
         Icon::Outline2d => {
-            line(&[(0.1, 0.2), (0.6, 0.2), (0.9, 0.5), (0.6, 0.85), (0.1, 0.85), (0.1, 0.2)]);
-            circle(0.4, 0.52, 0.12);
+            let pts = [(0.1, 0.2), (0.6, 0.2), (0.9, 0.5), (0.6, 0.85), (0.1, 0.85)];
+            fill(&pts, tone);
+            line_in(&[pts.as_slice(), &pts[..1]].concat(), bold);
+            disc(0.4, 0.52, 0.12, c);
         }
         Icon::Setup => {
-            slab(dim);
-            line(&[(0.05, 0.5), (0.05, 0.76), (0.2, 0.84), (0.2, 0.58)]);
-            line(&[(0.95, 0.5), (0.95, 0.76), (0.8, 0.84), (0.8, 0.58)]);
-            poly(&[(0.35, 0.55), (0.5, 0.48), (0.65, 0.55), (0.5, 0.62)], c.gamma_multiply(0.7));
+            slab();
+            fill(&[(0.02, 0.48), (0.18, 0.56), (0.18, 0.86), (0.02, 0.78)], c);
+            fill(&[(0.98, 0.48), (0.82, 0.56), (0.82, 0.86), (0.98, 0.78)], c);
+            fill(&[(0.35, 0.55), (0.5, 0.48), (0.65, 0.55), (0.5, 0.62)], c);
         }
-        Icon::Play => {
-            poly(&[(0.25, 0.12), (0.85, 0.5), (0.25, 0.88)], c);
-        }
+        Icon::Play => fill(&[(0.25, 0.12), (0.85, 0.5), (0.25, 0.88)], c),
         Icon::Pause => {
-            p.rect_filled(Rect::from_min_max(at(0.22, 0.12), at(0.42, 0.88)), 1.0, c);
-            p.rect_filled(Rect::from_min_max(at(0.58, 0.12), at(0.78, 0.88)), 1.0, c);
+            rr(0.22, 0.12, 0.42, 0.88, c);
+            rr(0.58, 0.12, 0.78, 0.88, c);
         }
-        Icon::Stop => {
-            p.rect_filled(Rect::from_min_max(at(0.18, 0.18), at(0.82, 0.82)), 2.0, c);
-        }
+        Icon::Stop => rr(0.18, 0.18, 0.82, 0.82, c),
     }
 }

@@ -106,7 +106,7 @@ impl App {
         }
         if self.ops.is_empty() {
             ui.add_space(6.0);
-            ui.weak("No operations yet. Add one with +, or let Auto plan choose them from the part and your tools.");
+            ui.weak("No operations yet. Add one with +, or let Suggest operations choose them from the part and your tools.");
             for n in &self.auto_notes {
                 ui.small(format!("• {n}"));
             }
