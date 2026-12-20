@@ -17,6 +17,8 @@ pub fn install(rs: &egui_wgpu::RenderState) {
 
 pub struct View {
     pub cam: Camera,
+    /// Where it was last drawn, for projecting points onto it.
+    pub rect: egui::Rect,
     key: u64,
     slot: SceneSlot,
     bounds: Bounds,
@@ -24,7 +26,7 @@ pub struct View {
 
 impl Default for View {
     fn default() -> Self {
-        View { cam: Camera::default(), key: 0, slot: Arc::default(), bounds: Bounds { min: Vec3::ZERO, max: Vec3::new(100.0, 100.0, 10.0) } }
+        View { cam: Camera::default(), rect: egui::Rect::NOTHING, key: 0, slot: Arc::default(), bounds: Bounds { min: Vec3::ZERO, max: Vec3::new(100.0, 100.0, 10.0) } }
     }
 }
 
@@ -39,15 +41,39 @@ impl View {
         }
     }
 
+    fn radius(&self) -> f64 {
+        self.bounds.min.dist(self.bounds.max).max(1.0) * 4.0 + self.cam.distance
+    }
+
+    /// Where a point lands on screen, as last drawn.
+    pub fn project(&self, p: Vec3) -> Option<egui::Pos2> {
+        let r = self.rect;
+        let (x, y, _) = self.cam.to_screen(p, f64::from(r.width()), f64::from(r.height()), self.radius())?;
+        Some(egui::pos2(r.left() + x as f32, r.top() + y as f32))
+    }
+
+    /// Turns to a named view and frames the scene.
+    pub fn look(&mut self, v: solidcraft_viewport::StandardView) {
+        self.cam.set_view(v);
+        self.cam.fit(&self.bounds);
+    }
+
+    pub fn fit(&mut self) {
+        self.cam.fit(&self.bounds);
+    }
+
     /// Draws the view; on a click, the picking ray (origin, direction) under the pointer.
     pub fn ui(&mut self, ui: &mut egui::Ui) -> Option<(Vec3, Vec3)> {
         let rect = ui.available_rect_before_wrap();
+        self.rect = rect;
         let r = ui.allocate_rect(rect, egui::Sense::click_and_drag());
         let ray = r.clicked().then(|| r.interact_pointer_pos()).flatten().map(|p| {
             let p = p - rect.min;
             self.cam.ray(f64::from(p.x), f64::from(p.y), f64::from(rect.width()), f64::from(rect.height()))
         });
-        let d = r.drag_delta();
+        // only drags that began on the view turn it, never one that wandered in from a button
+        let began_here = ui.input(|i| i.pointer.press_origin()).is_some_and(|p| rect.contains(p));
+        let d = if began_here { r.drag_delta() } else { egui::Vec2::ZERO };
         if r.dragged_by(egui::PointerButton::Primary) {
             self.cam.orbit(f64::from(d.x), f64::from(d.y));
         } else if r.dragged_by(egui::PointerButton::Secondary) || r.dragged_by(egui::PointerButton::Middle) {
@@ -64,9 +90,9 @@ impl View {
         }
 
         let painter = ui.painter_at(rect);
-        let dark = |v| egui::Color32::from_rgb(v, v, v + 6);
-        solidcraft_viewport_egui::paint_background(&painter, rect, dark(52), None, dark(24));
-        let radius = self.bounds.min.dist(self.bounds.max).max(1.0) * 4.0 + self.cam.distance;
+        let pal = crate::theme::p();
+        solidcraft_viewport_egui::paint_background(&painter, rect, pal.view_top, None, pal.view_bottom);
+        let radius = self.radius();
         let ppp = ui.ctx().pixels_per_point();
         let (back, eye) = (self.cam.back(), self.cam.eye());
         let f = |v: f64| v as f32;

@@ -69,15 +69,25 @@ impl Tool {
             OpKind::Finish => &[OpKind::Rough],
             _ => &[],
         };
-        let pick = |mat: &str| {
-            let of = |c: &&Cutting| if mat == ANY { c.material == ANY } else { c.material.eq_ignore_ascii_case(mat) };
+        // exact names first, then a row for the same alloy under another name ("6061 Dry" for
+        // "6061 Aluminium"), then the any-material rows
+        let pick = |mat: &str, loose: bool| {
+            let of = |c: &&Cutting| {
+                if mat == ANY {
+                    c.material == ANY
+                } else if loose {
+                    c.material != ANY && same_material(&c.material, mat)
+                } else {
+                    c.material.eq_ignore_ascii_case(mat)
+                }
+            };
             let mut own = self.cutting.iter().filter(of).find(|c| c.op == Some(op));
             for &k in kin {
                 own = own.or_else(|| self.cutting.iter().filter(of).find(|c| c.op == Some(k)));
             }
             own.or_else(|| self.cutting.iter().filter(of).find(|c| c.op.is_none()))
         };
-        let row = pick(m).or_else(|| pick(ANY))?;
+        let row = pick(m, false).or_else(|| pick(m, true)).or_else(|| pick(ANY, false))?;
         // Raster roughing meets the material like a slot (the first row is full width): an
         // adaptive row's thin stepover is the wrong fit, the tool's slotting row the right one.
         if matches!(op, OpKind::Rough | OpKind::Bore)
@@ -89,6 +99,25 @@ impl Tool {
         }
         Some(row)
     }
+}
+
+/// Whether two material names mean the same stock: the same name, or the same alloy number
+/// ("6061 Dry", "6061-T6" and "Aluminium 6061" are all 6061). Cutting data from tool makers
+/// and imported libraries rarely spells a material the way the job does.
+pub fn same_material(a: &str, b: &str) -> bool {
+    let (a, b) = (a.trim(), b.trim());
+    if a.eq_ignore_ascii_case(b) {
+        return true;
+    }
+    // alloy numbers: words that start with three or more digits, read up to the first non-digit
+    let codes = |s: &str| -> Vec<String> {
+        s.split(|c: char| !c.is_ascii_alphanumeric())
+            .map(|w| w.chars().take_while(char::is_ascii_digit).collect::<String>())
+            .filter(|d| d.len() >= 3)
+            .collect()
+    };
+    let ca = codes(a);
+    !ca.is_empty() && codes(b).iter().any(|d| ca.contains(d))
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -123,6 +152,12 @@ pub struct Machine {
     pub max_rpm: f64,
     #[serde(default)]
     pub tools: Vec<Tool>,
+    /// The camera watching it: an RTSP address (with its login), or empty.
+    #[serde(default)]
+    pub camera: String,
+    /// The probe plate's thickness, for zeroing Z with a touch plate, mm.
+    #[serde(default)]
+    pub probe_plate: Option<f64>,
 }
 
 impl Machine {
@@ -139,6 +174,8 @@ impl Machine {
             travel: [300.0, 300.0, 80.0],
             max_rpm: 24000.0,
             tools: Vec::new(),
+            camera: String::new(),
+            probe_plate: None,
         }
     }
 
@@ -236,11 +273,11 @@ pub fn resolve(m: &Machine, material: &str, ops: &[Op]) -> Result<Vec<Pass>, Str
 /// was chosen and why.
 pub fn auto_ops(m: &Machine, material: &str, part: &[Tri], avoid: &[Tri], setup: &Setup) -> Result<(Vec<Op>, Vec<String>), String> {
     let known = m.materials();
-    let listed = if known.is_empty() { "none yet: add cutting data on the Tools tab".to_string() } else { known.join(", ") };
+    let listed = if known.is_empty() { "none yet: add cutting data in the tool library".to_string() } else { known.join(", ") };
     if material.trim().is_empty() {
         return Err(format!("choose a material first; {}'s tools have data for: {listed}", m.name));
     }
-    if !known.iter().any(|k| k.eq_ignore_ascii_case(material.trim())) && !m.tools.iter().flat_map(|t| &t.cutting).any(|c| c.material == ANY) {
+    if !known.iter().any(|k| same_material(k, material)) && !m.tools.iter().flat_map(|t| &t.cutting).any(|c| c.material == ANY) {
         return Err(format!("no tool on {} has data for {material}; it has data for: {listed}", m.name));
     }
     let depth = -setup.floor;
@@ -265,7 +302,7 @@ pub fn auto_ops(m: &Machine, material: &str, part: &[Tri], avoid: &[Tri], setup:
             m.name
         ));
     };
-    let op = |kind, t: &Tool, leave| Op { kind, tool: t.name.clone(), step_down: None, stepover: None, feed: None, plunge: None, rpm: None, leave, shallow_only: false };
+    let op = |kind, t: &Tool, leave| Op { leave, ..Op::new(kind, &t.name) };
     let (mut ops, mut notes) = (Vec::new(), Vec::new());
     // Facing skims the top; more than that is roughing's work.
     if part_top < -1.0 - 1e-9 {
@@ -607,6 +644,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn matches_materials_by_alloy() {
+        assert!(same_material("6061 Dry", "6061 Aluminium"));
+        assert!(same_material("6061-T6", "Aluminium 6061"));
+        assert!(same_material("mdf", "MDF"));
+        assert!(!same_material("6061 Aluminium", "7075 Aluminium"));
+        assert!(!same_material("Oak", "Walnut"));
+        // an exact row still wins over a same-alloy one
+        let row = |m: &str, feed| Cutting { material: m.into(), op: Some(OpKind::Rough), feed, rpm: 1.0, ..Default::default() };
+        let t = Tool { cutting: vec![row("6061 Dry", 1.0), row("6061 Aluminium", 2.0)], ..Default::default() };
+        assert_eq!(t.cutting_for("6061 Aluminium", OpKind::Rough).map(|c| c.feed), Some(2.0));
+        assert_eq!(t.cutting_for("6061-T6", OpKind::Rough).map(|c| c.feed), Some(1.0));
+    }
+
+    #[test]
     fn imports_fusion_and_camcraft() {
         let fusion = br#"{"data":[
             {"type":"flat end mill","unit":"inches","description":"1/4 flat","geometry":{"DC":0.25,"NOF":2,"LCF":0.75},
@@ -673,7 +724,7 @@ mod tests {
         let row = |op, feed| Cutting { material: "oak".into(), op, feed, plunge: Some(300.0), rpm: 18000.0, step_down: Some(2.0), stepover: Some(2.5), ..Default::default() };
         let tool = |name: &str, d| Tool { name: name.into(), kind: ToolKind::Flat, diameter: d, center_cutting: Some(true), cutting: vec![row(Some(OpKind::Rough), 1500.0), row(Some(OpKind::Finish), 1000.0)], ..Default::default() };
         m.tools = vec![tool("6mm", 6.0), tool("3mm", 3.0)];
-        let op = |kind, t: &str| Op { kind, tool: t.into(), step_down: None, stepover: None, feed: None, plunge: None, rpm: None, leave: 0.0, shallow_only: false };
+        let op = |kind, t: &str| Op::new(kind, t);
         let ops = [op(OpKind::Rough, "6mm"), op(OpKind::Rough, "3mm"), op(OpKind::Finish, "6mm")];
         let p = resolve(&m, "Oak", &ops).unwrap();
         let got: Vec<_> = p.iter().map(|p| (p.tool_name.as_str(), p.tool_no, p.op, p.feed)).collect();

@@ -445,9 +445,14 @@ fn ws_send(s: &mut impl Write, op: u8, payload: &[u8]) -> Result<(), String> {
 
 /// One HTTP/1.1 request; the response body on a 2xx.
 fn http(host: &str, method: &str, path: &str, content_type: &str, body: &[u8]) -> Result<Vec<u8>, String> {
+    http_as("gSender", host, method, path, content_type, body)
+}
+
+/// A plain HTTP/1.1 request; `who` names the server in errors.
+pub(crate) fn http_as(who: &str, host: &str, method: &str, path: &str, content_type: &str, body: &[u8]) -> Result<Vec<u8>, String> {
     use std::net::ToSocketAddrs;
     let addr = host.to_socket_addrs().map_err(|e| format!("{host}: {e}"))?.next().ok_or(format!("{host}: no address"))?;
-    let mut s = std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(3)).map_err(|e| format!("gSender at {host}: {e}"))?;
+    let mut s = std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(3)).map_err(|e| format!("{who} at {host}: {e}"))?;
     s.set_read_timeout(Some(Duration::from_secs(60))).map_err(|e| e.to_string())?;
     let mut req = format!("{method} {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\nContent-Length: {}\r\n", body.len());
     if !content_type.is_empty() {
@@ -457,7 +462,7 @@ fn http(host: &str, method: &str, path: &str, content_type: &str, body: &[u8]) -
     s.write_all(req.as_bytes()).and_then(|_| s.write_all(body)).map_err(|e| e.to_string())?;
     let mut resp = Vec::new();
     s.read_to_end(&mut resp).map_err(|e| e.to_string())?;
-    let split = resp.windows(4).position(|w| w == b"\r\n\r\n").ok_or("gSender: bad HTTP response")?;
+    let split = resp.windows(4).position(|w| w == b"\r\n\r\n").ok_or(format!("{who}: bad HTTP response"))?;
     let head = String::from_utf8_lossy(&resp[..split]).to_string();
     let status: u32 = head.split_whitespace().nth(1).and_then(|c| c.parse().ok()).unwrap_or(0);
     let mut payload = resp[split + 4..].to_vec();
@@ -465,7 +470,7 @@ fn http(host: &str, method: &str, path: &str, content_type: &str, body: &[u8]) -
         payload = unchunk(&payload);
     }
     if !(200..300).contains(&status) {
-        return Err(format!("gSender: HTTP {status} {}", String::from_utf8_lossy(&payload).chars().take(200).collect::<String>()));
+        return Err(format!("{who}: HTTP {status} {}", String::from_utf8_lossy(&payload).chars().take(200).collect::<String>()));
     }
     Ok(payload)
 }
