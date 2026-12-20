@@ -924,7 +924,7 @@ impl App {
         theme::section(ui, "ffmpeg");
         ui.horizontal(|ui| {
             ui.label("Path");
-            if ui.add(egui::TextEdit::singleline(&mut self.settings.ffmpeg).hint_text("ffmpeg (found on the PATH)").desired_width(360.0)).lost_focus() {
+            if ui.add(egui::TextEdit::singleline(&mut self.settings.ffmpeg).hint_text("the ffmpeg installed with SlicerCam, else from the PATH").desired_width(360.0)).lost_focus() {
                 self.save_settings();
             }
             if ui.button("Browse…").clicked()

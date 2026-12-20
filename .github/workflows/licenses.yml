@@ -1,0 +1,40 @@
+# Fails a pull request or push that adds a dependency under a license SlicerCam can't ship (see ALLOWED in
+# scripts/third-party-notices.py), or that changes dependencies without regenerating THIRD_PARTY_NOTICES.txt.
+name: licenses
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+    paths:
+      - Cargo.toml
+      - Cargo.lock
+      - THIRD_PARTY_NOTICES.txt
+      - scripts/third-party-notices.py
+      - scripts/licenses/**
+      - scripts/ffmpeg.env
+      - .github/workflows/licenses.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      # Only `cargo metadata` runs (nothing is compiled); this keeps the crate downloads.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: licenses
+          cache-all-crates: true
+          cache-on-failure: true
+
+      # Dependabot's security PRs can't regenerate the notices file: for them only a stale file is let through.
+      - name: Check licenses and THIRD_PARTY_NOTICES.txt
+        run: python3 scripts/third-party-notices.py --check ${{ github.actor == 'dependabot[bot]' && '--allow-stale' || '' }}

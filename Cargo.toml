@@ -1,6 +1,6 @@
 [package]
 name = "slicercam"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 
@@ -25,6 +25,34 @@ serde_json = "1"
 # ONVIF camera login (WS-UsernameToken digest). Both are already in the lock file.
 sha1 = "0.10"
 base64 = "0.22"
+
+# Puts the icon into slicercam.exe (build.rs).
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
+
+# Installers, built by cargo-packager (cargo install cargo-packager --locked):
+#   cargo packager --release --formats nsis,wix    # Windows: -setup.exe and .msi
+#   cargo packager --release --formats dmg         # macOS: .dmg
+# Both bundle ffmpeg for the cameras: build it first with scripts/build-ffmpeg.sh <target>.
+[package.metadata.packager]
+product-name = "SlicerCam"
+identifier = "io.github.slicercam"
+publisher = "SlicerCam"
+description = "CNC CAM for GRBL and FluidNC, laid out like a 3D-printer slicer"
+before-packaging-command = "cargo build --release"
+out-dir = "target/packages"
+icons = ["packaging/icons/32x32.png", "packaging/icons/128x128.png", "packaging/icons/128x128@2x.png", "packaging/icons/icon.icns", "packaging/icons/icon.ico"]
+resources = ["THIRD_PARTY_NOTICES.txt", "LICENSE-MIT", "LICENSE-APACHE"]
+external-binaries = ["binaries/ffmpeg"]
+
+[package.metadata.packager.macos]
+minimum-system-version = "11.0"
+info-plist-path = "packaging/Info.plist"
+# Ad-hoc signed; the release workflow puts your own certificate's name here when it has one.
+signing-identity = "-"
+
+[package.metadata.packager.nsis]
+installer-icon = "packaging/icons/icon.ico"
 
 # SolidCraft's viewport callbacks need its patched egui, as its own workspace does.
 [patch.crates-io]
