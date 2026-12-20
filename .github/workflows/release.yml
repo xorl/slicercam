@@ -95,7 +95,7 @@ jobs:
           - os: windows-latest
             formats: nsis,wix
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 90 # a cold build (SolidCraft, wgpu, wasmtime: 600+ crates) took over 45 min on macOS
+    timeout-minutes: 180 # a cold build (SolidCraft, wgpu, wasmtime: 600+ crates) takes ~90 min on macOS, more on Windows
     steps:
       - uses: actions/checkout@v7
 
