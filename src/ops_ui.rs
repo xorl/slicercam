@@ -72,6 +72,67 @@ impl App {
         }
     }
 
+    /// Which way up to machine the part, worked out from its shape: a card with the reason and
+    /// a button to turn it that way, when it would do better another way up.
+    fn orientation_ui(&mut self, ui: &mut egui::Ui) {
+        let Some(m) = &self.model else { return };
+        let size = m.size();
+        let key = (m.raw.len(), m.xforms.len(), size.map(|v| (v * 1000.0).round() as i64));
+        if self.views.as_ref().is_none_or(|(k, _)| *k != key) {
+            self.views = Some((key, crate::cam::views(&m.raw)));
+        }
+        // turned already (by hand or by this advice): that is the choice made, so no more advice,
+        // which would only send it round again
+        let turned = m.xforms.iter().any(|x| matches!(x, crate::Xf::Rotate { axis: 0 | 1, deg } if deg.rem_euclid(360.0) > 1e-6));
+        let Some((_, Some(views))) = &self.views else { return };
+        if turned || self.advice_hidden == Some(key) {
+            return;
+        }
+        let all = crate::cam::advise(views, self.two_sided);
+        if all.is_empty() {
+            return;
+        }
+        let mut act = None;
+        ui.add_space(4.0);
+        egui::Frame::new().fill(theme::accent_soft()).stroke(Stroke::new(1.0, theme::accent())).corner_radius(8.0).inner_margin(10.0).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.strong("Which way up");
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.small_button("Not now").clicked() {
+                        self.advice_hidden = Some(key);
+                    }
+                });
+            });
+            for (n, advice) in all.iter().enumerate() {
+                if n > 0 {
+                    ui.separator();
+                }
+                ui.label(&advice.why);
+                let label = match (advice.face, advice.two_sided) {
+                    (Some(f), _) => format!("Turn the {} up", f.name()),
+                    (None, Some(true)) => "Top, then bottom".to_string(),
+                    _ => String::new(),
+                };
+                if !label.is_empty() && ui.button(label).clicked() {
+                    act = Some(advice.clone());
+                }
+            }
+        });
+        if let Some(advice) = act {
+            if let Some(two) = advice.two_sided {
+                self.two_sided = two;
+            }
+            if let (Some((axis, deg)), Some(m)) = (advice.face.and_then(|f| f.turn()), &mut self.model) {
+                m.xforms.push(crate::Xf::Rotate { axis, deg });
+                if m.reapply() {
+                    self.note = Some("some holes or countersinks are no longer upright after that change: drilling skips them".into());
+                }
+            }
+            self.dirty = true;
+        }
+    }
+
     pub(crate) fn operations_ui(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             theme::draw(ui.painter(), Rect::from_min_size(ui.cursor().min + vec2(0.0, 2.0), vec2(18.0, 18.0)), Icon::Pocket, theme::accent());
@@ -97,6 +158,7 @@ impl App {
         if self.two_sided {
             ui.small("Half-way through, you turn the part over front to back and zero X/Y on the same corner again.");
         }
+        self.orientation_ui(ui);
         let tool_names: Vec<String> = self.kit().tools.iter().map(|t| t.name.clone()).collect();
         if tool_names.is_empty() {
             ui.colored_label(theme::warn(), "This machine has no tools yet: add or import some in the tool library.");

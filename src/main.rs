@@ -867,6 +867,16 @@ pub(crate) struct App {
     shown: usize,
     playing: bool,
     play_rate: f64,
+    /// Two-sided playback: how far the stock is turned over on screen (0 side A up, 1 side B
+    /// up), whether playback stopped at the turn to say so, and whether that reminder is open.
+    turned: f32,
+    turn_asked: bool,
+    turn_note: bool,
+    /// The part looked at along each axis, for which way up to machine it, and what it was
+    /// worked out for: triangles, changes made, size in µm.
+    views: Option<((usize, usize, [i64; 3]), Option<cam::Views>)>,
+    /// Advice the user put away, for this shape of part.
+    advice_hidden: Option<(usize, usize, [i64; 3])>,
     view: view::View,
     /// The 3D mouse, started with the first frame (it needs the window's context).
     space_mouse: Option<space_mouse::SpaceMouse>,
@@ -975,6 +985,11 @@ impl Default for App {
             shown: usize::MAX,
             playing: false,
             play_rate: 100.0,
+            turned: 0.0,
+            turn_asked: false,
+            turn_note: false,
+            views: None,
+            advice_hidden: None,
             view,
             space_mouse: None,
             dirty: true,
@@ -1090,13 +1105,32 @@ impl eframe::App for App {
             // whole moves only, so a long rapid lands in one frame
             let mut budget = self.play_rate * ui.input(|i| i.stable_dt) as f64;
             while budget > 0.0 && self.shown < s.moves.len() {
+                // side A done: stop to turn the part over, once each time playback passes here
+                if s.side_b == Some(self.shown) && !self.turn_asked {
+                    (self.turn_asked, self.turn_note, self.playing) = (true, true, false);
+                    break;
+                }
                 let (a, b) = (s.moves[self.shown.max(1) - 1].p, s.moves[self.shown].p);
                 budget -= ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt();
                 self.shown += 1;
             }
-            self.playing = self.shown < s.moves.len();
+            self.playing &= self.shown < s.moves.len();
             self.dirty = true;
             ui.ctx().request_repaint();
+        }
+        // the stock turns over on screen as playback goes from side A to side B, and back
+        if let Some(s) = &self.sliced {
+            let b = s.side_b.filter(|_| self.previewing);
+            if b.is_none_or(|b| self.shown < b) {
+                self.turn_asked = false;
+            }
+            let want = if b.is_some_and(|b| self.shown >= b) { 1.0 } else { 0.0 };
+            if self.turned != want {
+                let step = ui.input(|i| i.stable_dt) / 1.4;
+                self.turned = if want > self.turned { (self.turned + step).min(want) } else { (self.turned - step).max(want) };
+                self.dirty = true;
+                ui.ctx().request_repaint();
+            }
         }
         if self.link.is_some() || self.gwatch.is_some() || self.dev.stream.is_some() || self.dev.busy.is_some() {
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(80));
@@ -1129,6 +1163,7 @@ impl eframe::App for App {
         self.materials_window(&ctx);
         self.tools_window(&ctx);
         self.export_window(&ctx);
+        self.turn_over_window(&ctx);
         self.new_project_window(&ctx);
         self.picker_window(&ctx);
         match self.tab {
@@ -1625,10 +1660,19 @@ impl App {
         let [sx, sy, sz] = self.stock.size;
         let previewing = self.previewing && self.sliced.is_some();
         let d = self.display;
+        // Turned over front to back for side B: half a turn about X through the stock's middle,
+        // eased, so side B's moves (kept in side A's frame) land on top as they run.
+        let t = if previewing { f64::from(self.turned) } else { 0.0 };
+        let angle = std::f64::consts::PI * t * t * (3.0 - 2.0 * t);
+        let (cos, sin) = (angle.cos(), angle.sin());
+        let (y0, z0) = (sy / 2.0, -sz / 2.0);
+        let turn = |p: [f64; 3]| if t == 0.0 { p } else { [p[0], y0 + (p[1] - y0) * cos - (p[2] - z0) * sin, z0 + (p[1] - y0) * sin + (p[2] - z0) * cos] };
+        let turn_tris = |tris: &[Tri]| -> Vec<Tri> { tris.iter().map(|t| [turn(t[0]), turn(t[1]), turn(t[2])]).collect() };
+        let turning = t > 0.0 && t < 1.0;
         let mat = library::colour(&self.materials, &self.material);
         if let Some(m) = &self.model {
             if !previewing || d.part {
-                let mut part = SceneMesh::solid(mesh(&m.placed(self.stock.part_at)), Rgb(52, 150, 142));
+                let mut part = SceneMesh::solid(mesh(&turn_tris(&m.placed(self.stock.part_at))), Rgb(52, 150, 142));
                 if previewing {
                     part.opacity = 0.35;
                 }
@@ -1666,10 +1710,20 @@ impl App {
         if let (true, Some(s)) = (previewing, &self.sliced)
             && !s.tabs.is_empty()
         {
-            scene.meshes.push(SceneMesh::solid(mesh(&s.tabs), Rgb(220, 170, 60)));
+            scene.meshes.push(SceneMesh::solid(mesh(&turn_tris(&s.tabs)), Rgb(220, 170, 60)));
         }
         if let (true, true, Some(sim)) = (previewing, d.stock, &self.sim) {
-            scene.meshes.push(SceneMesh::solid(Arc::new(sim.mesh()), Rgb(mat[0], mat[1], mat[2])));
+            let mut m = sim.mesh();
+            if t > 0.0 {
+                for p in &mut m.positions {
+                    let q = turn([p.x, p.y, p.z]);
+                    *p = Vec3::new(q[0], q[1], q[2]);
+                }
+                for n in &mut m.normals {
+                    *n = Vec3::new(n.x, n.y * cos - n.z * sin, n.y * sin + n.z * cos);
+                }
+            }
+            scene.meshes.push(SceneMesh::solid(Arc::new(m), Rgb(mat[0], mat[1], mat[2])));
         } else {
             let c = if previewing { Rgb(150, 150, 160) } else { Rgb(mat[0].saturating_sub(30), mat[1].saturating_sub(30), mat[2].saturating_sub(30)) };
             for l in view::box_lines([0.0, 0.0, -sz], [sx, sy, 0.0]) {
@@ -1693,10 +1747,10 @@ impl App {
         scene.lines.push(SceneLine { on_top: true, ..line(vec![view::v([0.0, 0.0, 0.0]), view::v([0.0, 0.0, tri])], Rgb(40, 100, 230), 2.5) });
         if let (true, Some(s)) = (previewing, &self.sliced) {
             let at = s.moves.get(self.shown.max(1) - 1).filter(|_| self.shown < s.moves.len());
-            if let (true, Some(m)) = (d.tool, at) {
+            if let (true, false, Some(m)) = (d.tool, turning, at) {
                 let p = &s.passes[m.pass];
                 let len = p.flute_len.unwrap_or(p.d * 4.0).max(10.0) + 15.0;
-                scene.meshes.push(SceneMesh::solid(Arc::new(sim::tool_mesh(m.p, p.d, len)), Rgb(214, 168, 64)));
+                scene.meshes.push(SceneMesh::solid(Arc::new(sim::tool_mesh(turn(m.p), p.d, len)), Rgb(214, 168, 64)));
             }
             if d.paths {
                 // One polyline per run of rapids, or of cuts in one layer.
@@ -1717,10 +1771,10 @@ impl App {
                                 scene.lines.push(line(pts, c, wd));
                             }
                         }
-                        run.push(view::v(a.p));
+                        run.push(view::v(turn(a.p)));
                         kind = Some((b.rapid, b.layer));
                     }
-                    run.push(view::v(b.p));
+                    run.push(view::v(turn(b.p)));
                 }
                 if let Some((rapid, layer)) = kind
                     && (!rapid || d.rapids)
