@@ -438,11 +438,6 @@ impl Path {
     fn enter(&mut self, c: &Ctx, route: &[[f64; 3]], layer: u32) -> bool {
         let p = route[0];
         let (n, safe) = (c.n, c.safe);
-        // Over the top of whatever lies between here and there, or safe Z from nowhere.
-        let hop = match self.at() {
-            Some(cur) => (c.top_along([cur[0], cur[1]], [p[0], p[1]]).max(cur[2]).max(p[2]) + CLEARANCE).min(safe),
-            None => safe,
-        };
         let material = c.cutter.z(c.stock, p[0], p[1]);
         let above = material.max(p[2]) + CLEARANCE;
         let in_air = material <= p[2] + 1e-3;
@@ -463,13 +458,25 @@ impl Path {
             self.push(false, p, layer, n);
             return true;
         }
+        // Where the rapid goes: the top of the ramp, which can be along the route from p.
+        let start = ramp.as_ref().and_then(|r| r.as_ref()).map_or(p, |r| r[0]);
+        // Down to just above the material there, rapid; any of the ramp still in material is fed.
+        let above_start = above.max(c.cutter.z(c.stock, start[0], start[1]) + CLEARANCE);
+        // Over the top of whatever lies between here and there, or safe Z from nowhere. Measured
+        // along the line the rapid actually takes, to `start`, not to p.
+        let hop = match self.at() {
+            Some(cur) => (c.top_along([cur[0], cur[1]], [start[0], start[1]]).max(cur[2]).max(above_start) + CLEARANCE).min(safe),
+            None => safe,
+        };
         if let Some(cur) = self.at() {
             self.push(true, [cur[0], cur[1], hop], layer, n);
         }
-        let start = ramp.as_ref().and_then(|r| r.as_ref()).map_or(p, |r| r[0]);
         self.push(true, [start[0], start[1], hop], layer, n);
-        if above < hop {
-            self.push(true, [start[0], start[1], above], layer, n);
+        if above_start < hop {
+            self.push(true, [start[0], start[1], above_start], layer, n);
+        }
+        if above_start > start[2] + 1e-9 && above_start > above + 1e-9 {
+            self.push(false, [start[0], start[1], start[2].max(above)], layer, n);
         }
         match ramp {
             Some(Some(r)) => r.into_iter().skip(1).for_each(|q| self.push(false, q, layer, n)),
@@ -548,11 +555,15 @@ fn ramp_down(c: &Ctx, route: &[[f64; 3]], from_z: f64) -> Option<Vec<[f64; 3]>> 
         if d < 1e-9 {
             continue;
         }
-        track.push(*q);
-        len += d;
-        if len >= cap {
+        if len + d >= cap {
+            // a long segment is cut short, so the ramp stays near the route's start
+            let t = (cap - len) / d;
+            track.push([last[0] + (q[0] - last[0]) * t, last[1] + (q[1] - last[1]) * t, last[2] + (q[2] - last[2]) * t]);
+            len = cap;
             break;
         }
+        track.push(*q);
+        len += d;
     }
     if len < c.pass.d / 4.0 {
         return None;
@@ -1261,6 +1272,51 @@ mod tests {
             !w[1].rapid && (a[2] + 1.0).abs() < 1e-9 && (b[2] + 1.0).abs() < 1e-9 && (a[1] - 10.0).abs() < 0.5 && a[0].min(b[0]) < 10.0 && a[0].max(b[0]) > 10.0
         });
         assert!(on_top, "finish never rode the block's top");
+    }
+
+    /// Entering a long run with a tool that must ramp in: the ramp starts away from the run's
+    /// near end, so the rapid there must clear what lies on the line to the ramp's start, not
+    /// the line to the near end. Here a post stands between the tool and the run's far end; the
+    /// way to the near end is clear. (The bug: a rapid straight across the part, at the height
+    /// that was only clear along the other line.)
+    #[test]
+    fn rapid_to_a_ramp_clears_what_lies_on_its_way() {
+        let (lo, hi) = ([-5.0, -5.0], [105.0, 65.0]);
+        let res = 0.2;
+        let stock_size = [100.0, 60.0, 10.0];
+        let post = box_tris([30.0, 20.0, -10.0], [50.0, 40.0, 0.0]);
+        let obstacles = Heightmap::of(&post, lo, hi, res, -10.0);
+        // everything but the post already cut down to Z -8
+        let mut stock = Heightmap::stock(lo, hi, res, stock_size);
+        for j in 0..stock.ny as i64 {
+            for i in 0..stock.nx as i64 {
+                stock.lower(i, j, -8.0);
+            }
+        }
+        let stock = stock.with(&obstacles);
+        let p = Pass { center_cutting: false, ramp_angle: Some(3.0), ..pass(OpKind::Rough, 3.175, 1.27, 0.0) };
+        let cutter = Cutter::new(p.tool, p.d, res);
+        let c = Ctx { obstacles: &obstacles, stock: &stock, cutter: &cutter, pass: &p, n: 0, safe: 5.0, res };
+        // the tool down at Z -9 left of the post; the run along Y 55 starts at its near end,
+        // X 10, and goes 80 mm right through material 1 mm above the cut
+        let mut path = Path { moves: vec![Move { rapid: false, p: [10.0, 30.0, -9.0], layer: 0, pass: 0 }] };
+        let route = [[10.0, 55.0, -9.0], [90.0, 55.0, -9.0]];
+        assert!(path.enter(&c, &route, 0));
+        let r = p.d / 2.0;
+        for w in path.moves.windows(2) {
+            let (a, b) = (w[0].p, w[1].p);
+            let len = ((b[0] - a[0]).powi(2) + (b[1] - a[1]).powi(2)).sqrt();
+            let n = (len / 0.1).ceil().max(1.0) as usize;
+            for k in 0..=n {
+                let t = k as f64 / n as f64;
+                let q = [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t];
+                let dx = (30.0 - q[0]).max(q[0] - 50.0).max(0.0);
+                let dy = (20.0 - q[1]).max(q[1] - 40.0).max(0.0);
+                if (dx * dx + dy * dy).sqrt() < r - res {
+                    assert!(q[2] >= -1e-6, "{} through the post at {q:?}, from {a:?} to {b:?}", if w[1].rapid { "rapid" } else { "cut" });
+                }
+            }
+        }
     }
 
     /// A jaw along the stock's front, its top 2 mm below the stock top: no move may bring the
