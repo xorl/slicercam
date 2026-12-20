@@ -193,8 +193,15 @@ impl App {
         }
         Panel::left("dev nav").exact_size(270.0).resizable(false).show(ui, |ui| egui::ScrollArea::vertical().show(ui, |ui| self.dev_nav(ui)));
         let m = self.machine().clone();
+        // Through gSender the machine is gSender's to drive; the camera is this app's own.
         if m.conn == Conn::GSender {
-            egui::CentralPanel::default().show(ui, |ui| self.gsender_ui(ui, &m));
+            egui::CentralPanel::default().show(ui, |ui| {
+                if self.dev.page == Page::Camera {
+                    egui::ScrollArea::vertical().show(ui, |ui| self.camera_page(ui));
+                } else {
+                    self.gsender_ui(ui, &m);
+                }
+            });
             return;
         }
         let alive = self.link.as_ref().is_some_and(|l| l.machine.lock().is_ok_and(|m| m.connected));
@@ -375,14 +382,22 @@ impl App {
             }
         }
         ui.separator();
-        for (page, icon, label) in [
-            (Page::Control, Icon::Move, "Jog and zero"),
-            (Page::Wizard, Icon::Setup, "Zeroing guide"),
-            (Page::Camera, Icon::Camera, "Camera"),
-            (Page::Diagnostics, Icon::Log, "Diagnostics"),
-            (Page::Firmware, Icon::Gear, "Firmware settings"),
-        ] {
-            let on = self.dev.page == page;
+        // Through gSender, gSender jogs, zeroes and talks to the firmware: only its own page and
+        // the camera here.
+        let pages: &[(Page, Icon, &str)] = if self.machine().conn == Conn::GSender {
+            &[(Page::Control, Icon::Move, "gSender"), (Page::Camera, Icon::Camera, "Camera")]
+        } else {
+            &[
+                (Page::Control, Icon::Move, "Jog and zero"),
+                (Page::Wizard, Icon::Setup, "Zeroing guide"),
+                (Page::Camera, Icon::Camera, "Camera"),
+                (Page::Diagnostics, Icon::Log, "Diagnostics"),
+                (Page::Firmware, Icon::Gear, "Firmware settings"),
+            ]
+        };
+        let gsender = self.machine().conn == Conn::GSender;
+        for &(page, icon, label) in pages {
+            let on = self.dev.page == page || (gsender && page == Page::Control && self.dev.page != Page::Camera);
             let r = ui.add(egui::Button::selectable(on, format!("      {label}")).min_size(vec2(ui.available_width(), 30.0)));
             theme::draw(ui.painter(), egui::Rect::from_center_size(r.rect.left_center() + vec2(16.0, 0.0), vec2(15.0, 15.0)), icon, if on { theme::on_accent() } else { theme::muted() });
             if r.clicked() {
