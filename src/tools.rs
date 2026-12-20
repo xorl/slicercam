@@ -245,9 +245,17 @@ pub fn resolve(m: &Machine, material: &str, ops: &[Op]) -> Result<Vec<Pass>, Str
                 center_cutting: matches!(tool.kind, ToolKind::Drill | ToolKind::Chamfer) || tool.center_cutting == Some(true),
                 ramp_angle: row.and_then(|r| r.ramp_angle),
                 shallow_only: op.shallow_only && op.kind == OpKind::Finish,
+                rings: op.rings && op.kind == OpKind::Rough,
+                rows: op.rows,
+                one_way: op.one_way && op.kind == OpKind::Finish,
                 step_down: need(op.step_down, row.and_then(|r| r.step_down), "step-down")?,
                 // a waterline follows the walls: no stepover to it
-                stepover: if matches!(op.kind, OpKind::Waterline | OpKind::Drill | OpKind::Chamfer | OpKind::Contour) { op.stepover.unwrap_or(tool.diameter) } else { need(op.stepover, row.and_then(|r| r.stepover), "stepover")? },
+                stepover: if matches!(op.kind, OpKind::Waterline | OpKind::Drill | OpKind::Chamfer | OpKind::Contour) { op.stepover.unwrap_or(tool.diameter) } else if let (OpKind::Finish, ToolKind::Ball, Some(h)) = (op.kind, tool.kind, op.scallop.filter(|h| *h > 0.0 && *h < tool.diameter / 2.0)) {
+                    // rows a ball leaves ridges h high between: 2 sqrt(h (d - h)) apart
+                    2.0 * (h * (tool.diameter - h)).sqrt()
+                } else {
+                    need(op.stepover, row.and_then(|r| r.stepover), "stepover")?
+                },
                 leave: if matches!(op.kind, OpKind::Rough | OpKind::Face) { op.leave } else { 0.0 },
                 feed: need(op.feed, row.map(|r| r.feed), "feed")?,
                 plunge: need(op.plunge, row.and_then(|r| r.plunge), "plunge feed")?,

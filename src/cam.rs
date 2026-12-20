@@ -6,7 +6,14 @@
 //!   instead of going all the way up to safe Z;
 //! - it enters material by plunging only if it cuts at its centre, and ramps in otherwise;
 //! - each layer's regions are cut in nearest-neighbour order, linked without lifting where the
-//!   way between them is clear.
+//!   way between them is clear;
+//! - roughing goes round in rings a stepover apart, from outside in towards the walls, climb
+//!   milling, so the tool takes one stepover at a time and is never buried full width (rows
+//!   across the stock remain a choice); it takes one pocket down to its floor before the next,
+//!   eases the feed wherever it still meets more material than the stepover, and rounds hard
+//!   corners away from the walls;
+//! - walls and the cut-out run climb too; finishing rows run along the part's longer side, along
+//!   X or Y, or both, back and forth or one way.
 //!
 //! Work frame: X/Y zero at the stock's front-left corner, Z zero at the stock top.
 
@@ -97,6 +104,19 @@ pub struct Op {
     /// Finishing only: leave steep walls (over 45°) to a waterline pass.
     #[serde(default)]
     pub shallow_only: bool,
+    /// Roughing only: rings at a steady distance from the walls, each taking one stepover, instead
+    /// of rows across the stock.
+    #[serde(default = "yes")]
+    pub rings: bool,
+    /// Finishing only: which way the rows run.
+    #[serde(default)]
+    pub rows: Rows,
+    /// Finishing only: every row cut the same way, instead of back and forth.
+    #[serde(default)]
+    pub one_way: bool,
+    /// Finishing with a ball only: the ridge height left between rows, mm; sets the stepover.
+    #[serde(default)]
+    pub scallop: Option<f64>,
     /// Switched off: kept in the job, but not cut.
     #[serde(default = "yes")]
     pub enabled: bool,
@@ -109,8 +129,21 @@ fn yes() -> bool {
 impl Op {
     /// A new operation of `kind` with `tool`, every number from the tool's cutting data.
     pub fn new(kind: OpKind, tool: &str) -> Op {
-        Op { kind, tool: tool.into(), step_down: None, stepover: None, feed: None, plunge: None, rpm: None, leave: 0.0, shallow_only: false, enabled: true }
+        Op { kind, tool: tool.into(), step_down: None, stepover: None, feed: None, plunge: None, rpm: None, leave: 0.0, shallow_only: false, rings: true, rows: Rows::Auto, one_way: false, scallop: None, enabled: true }
     }
+}
+
+/// Which way finishing rows run.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Rows {
+    /// Along the part's longer side: fewer turns.
+    #[default]
+    Auto,
+    X,
+    Y,
+    /// Along X, then along Y over the same ground.
+    Cross,
 }
 
 /// How the part is held once the cut frees it.
@@ -160,6 +193,9 @@ pub struct Pass {
     pub stepover: f64,
     pub leave: f64,
     pub shallow_only: bool,
+    pub rings: bool,
+    pub rows: Rows,
+    pub one_way: bool,
     pub feed: f64,
     pub plunge: f64,
     pub rpm: f64,
@@ -238,6 +274,9 @@ pub struct Move {
     pub layer: u32,
     /// Index into the passes.
     pub pass: usize,
+    /// Share of the pass's feed rate: below 1 where more of the tool is in material than its
+    /// stepover puts there.
+    pub feed: f64,
 }
 
 /// A toolpath and what the planner could not do.
@@ -298,6 +337,10 @@ impl Heightmap {
         hm.h.iter_mut().filter(|v| **v == f64::NEG_INFINITY).for_each(|v| *v = floor);
         hm.outside = floor;
         hm
+    }
+
+    fn copy(&self) -> Heightmap {
+        Heightmap { h: self.h.clone(), ..*self }
     }
 
     /// The higher of the two at each cell (same grid).
@@ -372,6 +415,8 @@ impl Heightmap {
 /// A cutter's shape on the grid: (di, dj, how far its tip sits below its profile there).
 pub struct Cutter {
     kernel: Vec<(i64, i64, f64)>,
+    /// How far out from its axis the footprint goes.
+    reach: f64,
 }
 
 impl Cutter {
@@ -395,7 +440,7 @@ impl Cutter {
                 }
             }
         }
-        Cutter { kernel }
+        Cutter { kernel, reach }
     }
 
     /// A V tool: `angle` included, flat `tip_d` across at the tip.
@@ -463,19 +508,26 @@ impl Ctx<'_> {
 /// Appends moves, folding a point into the last one when the three are collinear.
 struct Path {
     moves: Vec<Move>,
+    /// Share of the feed rate the next cutting moves get.
+    feed: f64,
 }
 
 impl Path {
+    fn new() -> Path {
+        Path { moves: Vec::new(), feed: 1.0 }
+    }
+
     fn push(&mut self, rapid: bool, p: [f64; 3], layer: u32, pass: usize) {
         let n = self.moves.len();
+        let feed = if rapid { 1.0 } else { self.feed };
         if n >= 2 {
             let (a, b) = (self.moves[n - 2], self.moves[n - 1]);
-            if a.rapid == rapid && b.rapid == rapid && b.layer == layer && b.pass == pass && a.pass == pass && collinear(a.p, b.p, p) {
+            if a.rapid == rapid && b.rapid == rapid && b.layer == layer && b.pass == pass && a.pass == pass && b.feed == feed && collinear(a.p, b.p, p) {
                 self.moves[n - 1].p = p;
                 return;
             }
         }
-        self.moves.push(Move { rapid, p, layer, pass });
+        self.moves.push(Move { rapid, p, layer, pass, feed });
     }
 
     fn at(&self) -> Option<[f64; 3]> {
@@ -729,7 +781,7 @@ pub fn plan(part: &[Tri], avoid: &[Tri], setup: &Setup, passes: &[Pass]) -> Resu
     let xs: Vec<f64> = (0..=(sx / res).ceil() as usize).map(|i| (i as f64 * res).min(sx)).collect();
     let rows = |step: f64| -> Vec<f64> { (0..=(sy / step).ceil() as usize).map(|k| (k as f64 * step).min(sy)).collect() };
 
-    let mut path = Path { moves: Vec::new() };
+    let mut path = Path::new();
     let mut warnings = Vec::new();
     let mut layer = 0;
     // ponytail: each pass weighs the same on the bar; weigh by area x depth if it lies too much
@@ -755,7 +807,24 @@ pub fn plan(part: &[Tri], avoid: &[Tri], setup: &Setup, passes: &[Pass]) -> Resu
         {
             let c = Ctx { obstacles: &obstacles, stock: &stock, cutter: &cutter, pass: p, n, safe, res };
             match p.op {
-                OpKind::Face | OpKind::Rough => {
+                OpKind::Rough => {
+                    let start = path.moves.len();
+                    skipped += rough(&mut path, &c, setup, &near, deepest, &mut layer, of)?;
+                    // Rings: rounded corners where the path turns hard at one depth, so the machine
+                    // doesn't stop dead there. Only away from the walls, where the sliver a
+                    // round leaves outside it falls to the next ring in (the stepover leaves
+                    // the tool reach to spare), and rows never: their ends are at the walls.
+                    if p.rings && p.stepover <= 0.45 * p.d {
+                        let rho = (p.stepover / 4.0).min(1.0);
+                        let room = |q: [f64; 3]| (0..8).all(|k| {
+                            let t = k as f64 * std::f64::consts::FRAC_PI_4;
+                            let o = [q[0] + (rho + res) * t.cos(), q[1] + (rho + res) * t.sin(), q[2]];
+                            c.clear(o, o, q[2] - p.leave)
+                        });
+                        round_corners(&mut path.moves, start, rho, res, &|a, b| c.clear(a, b, a[2] - p.leave), &room);
+                    }
+                }
+                OpKind::Face => {
                     let ys = rows(p.stepover);
                     let cl: Vec<Vec<f64>> = ys.iter().map(|&y| xs.iter().map(|&x| cutter.z(&obstacles, x, y) + p.leave).collect()).collect();
                     let bottom = if p.op == OpKind::Face { top(part).unwrap_or(0.0).min(0.0) } else { deepest };
@@ -826,6 +895,9 @@ pub fn plan(part: &[Tri], avoid: &[Tri], setup: &Setup, passes: &[Pass]) -> Resu
                             if cutout && (outer(&loops, k) || !lp.iter().any(|q| near(q[0], q[1]))) {
                                 continue;
                             }
+                            // climb: the wall on the right
+                            let mut lp = lp.clone();
+                            orient(&mut lp, &|x, y| -cutter.z(&obstacles, x, y), res);
                             let route: Vec<[f64; 3]> = lp.iter().map(|q| [q[0], q[1], z]).collect();
                             if !route.iter().any(|q| cutter.z(&stock, q[0], q[1]) > z + 0.01) {
                                 continue; // nothing left on this wall at this level
@@ -982,6 +1054,9 @@ pub fn plan(part: &[Tri], avoid: &[Tri], setup: &Setup, passes: &[Pass]) -> Resu
                             if !outer(&loops, k) {
                                 continue;
                             }
+                            // climb: the part on the right
+                            let mut lp = lp.clone();
+                            orient(&mut lp, &|x, y| -cutter.z(&outline, x, y), res);
                             let route: Vec<[f64; 3]> = lp.iter().map(|q| [q[0], q[1], z.max(cutter.z(obstacles, q[0], q[1]))]).collect();
                             if z <= bottom + 1e-9 {
                                 round += lp.len();
@@ -1010,43 +1085,66 @@ pub fn plan(part: &[Tri], avoid: &[Tri], setup: &Setup, passes: &[Pass]) -> Resu
                 }
                 OpKind::Finish => {
                     // Row by row along the surface, only where material is left; short stretches
-                    // of nothing to cut are ridden over, longer ones hopped.
-                    for (r, &y) in rows(p.stepover).iter().enumerate() {
-                        let row: Vec<f64> = if r % 2 == 0 { xs.clone() } else { xs.iter().rev().copied().collect() };
-                        let pts: Vec<[f64; 3]> = row.iter().map(|&x| [x, y, cutter.z(&obstacles, x, y)]).collect();
-                        let steep = |q: &[f64; 3]| {
-                            let g = |dx: f64, dy: f64| (cutter.z(&obstacles, q[0] + dx, q[1] + dy) - q[2]).abs() / res;
-                            g(res, 0.0).max(g(-res, 0.0)).max(g(0.0, res)).max(g(0.0, -res)) > 1.0
-                        };
-                        let work: Vec<bool> = pts.iter().map(|q| cutter.z(&stock, q[0], q[1]) > q[2] + 0.01 && !(p.shallow_only && steep(q)) && near(q[0], q[1])).collect();
-                        let gap = (2.0 * p.d / res).ceil() as usize;
-                        let mut spans: Vec<(usize, usize)> = Vec::new();
-                        for (i, &w) in work.iter().enumerate() {
-                            if !w {
-                                continue;
-                            }
-                            match spans.last_mut() {
-                                Some(s) if i - s.1 <= gap => s.1 = i,
-                                _ => spans.push((i, i)),
-                            }
+                    // of nothing to cut are ridden over, longer ones hopped. Rows run along X or
+                    // Y (by default along the part's longer side, so there are fewer turns), or
+                    // both over the same ground; back and forth, or each the same way.
+                    let along: &[bool] = match p.rows {
+                        Rows::X => &[true],
+                        Rows::Y => &[false],
+                        Rows::Cross => &[true, false],
+                        Rows::Auto => {
+                            let span = |k: usize| part.iter().flatten().map(|q| q[k]).fold(f64::INFINITY, f64::min)..=part.iter().flatten().map(|q| q[k]).fold(f64::NEG_INFINITY, f64::max);
+                            let (w, h) = (span(0), span(1));
+                            if w.end() - w.start() >= h.end() - h.start() { &[true] } else { &[false] }
                         }
-                        for (a, b) in spans {
-                            let span = &pts[a..=b];
-                            let cur = path.at();
-                            let near = cur.is_some_and(|c| (c[1] - y).abs() <= p.stepover + res && (c[0] - span[0][0]).abs() <= p.stepover + res);
-                            if near && let Some(c) = cur {
-                                // over from the last row's end, along the surface between them
-                                let k = ((y - c[1]).abs() / res).ceil().max(1.0) as usize;
-                                for s in 1..k {
-                                    let yy = c[1] + (y - c[1]) * s as f64 / k as f64;
-                                    path.push(false, [span[0][0], yy, cutter.z(&obstacles, span[0][0], yy)], layer, n);
+                    };
+                    for &along_x in along {
+                        // u runs along a row, v across the rows
+                        let (ulen, vlen) = if along_x { (sx, sy) } else { (sy, sx) };
+                        let us: Vec<f64> = (0..=(ulen / res).ceil() as usize).map(|i| (i as f64 * res).min(ulen)).collect();
+                        let vs: Vec<f64> = (0..=(vlen / p.stepover).ceil() as usize).map(|k| (k as f64 * p.stepover).min(vlen)).collect();
+                        let surf = |u: f64, v: f64| {
+                            let (x, y) = if along_x { (u, v) } else { (v, u) };
+                            [x, y, cutter.z(&obstacles, x, y)]
+                        };
+                        for (r, &v) in vs.iter().enumerate() {
+                            let row: Vec<f64> = if r % 2 == 0 || p.one_way { us.clone() } else { us.iter().rev().copied().collect() };
+                            let pts: Vec<[f64; 3]> = row.iter().map(|&u| surf(u, v)).collect();
+                            let steep = |q: &[f64; 3]| {
+                                let g = |dx: f64, dy: f64| (cutter.z(&obstacles, q[0] + dx, q[1] + dy) - q[2]).abs() / res;
+                                g(res, 0.0).max(g(-res, 0.0)).max(g(0.0, res)).max(g(0.0, -res)) > 1.0
+                            };
+                            let work: Vec<bool> = pts.iter().map(|q| cutter.z(&stock, q[0], q[1]) > q[2] + 0.01 && !(p.shallow_only && steep(q)) && near(q[0], q[1])).collect();
+                            let gap = (2.0 * p.d / res).ceil() as usize;
+                            let mut spans: Vec<(usize, usize)> = Vec::new();
+                            for (i, &w) in work.iter().enumerate() {
+                                if !w {
+                                    continue;
                                 }
-                                path.push(false, span[0], layer, n);
-                            } else if !path.enter(&c, span, layer) {
-                                skipped += 1;
-                                continue;
+                                match spans.last_mut() {
+                                    Some(s) if i - s.1 <= gap => s.1 = i,
+                                    _ => spans.push((i, i)),
+                                }
                             }
-                            span[1..].iter().for_each(|&q| path.push(false, q, layer, n));
+                            for (a, b) in spans {
+                                let span = &pts[a..=b];
+                                // where the tool is, as (u, v)
+                                let at = path.at().map(|q| if along_x { [q[0], q[1]] } else { [q[1], q[0]] });
+                                let su = row[a];
+                                let over = !p.one_way && at.is_some_and(|q| (q[1] - v).abs() <= p.stepover + res && (q[0] - su).abs() <= p.stepover + res);
+                                if over && let Some(q) = at {
+                                    // over from the last row's end, along the surface between them
+                                    let k = ((v - q[1]).abs() / res).ceil().max(1.0) as usize;
+                                    for s in 1..k {
+                                        path.push(false, surf(su, q[1] + (v - q[1]) * s as f64 / k as f64), layer, n);
+                                    }
+                                    path.push(false, span[0], layer, n);
+                                } else if !path.enter(&c, span, layer) {
+                                    skipped += 1;
+                                    continue;
+                                }
+                                span[1..].iter().for_each(|&q| path.push(false, q, layer, n));
+                            }
                         }
                     }
                     layer += 1;
@@ -1078,6 +1176,580 @@ pub fn plan(part: &[Tri], avoid: &[Tri], setup: &Setup, passes: &[Pass]) -> Resu
     }
     setup.tell(1.0, || "Writing G-code".into())?;
     Ok(Plan { moves: path.moves, warnings })
+}
+
+/// A stretch of a roughing layer to cut: a row, or a ring (or the part of one with material by
+/// it). Rings run one way only, climb, so they are `fixed`.
+struct Route {
+    pts: Vec<[f64; 3]>,
+    /// Round on itself, its last point its first: it can start anywhere.
+    closed: bool,
+    /// Rings: how many stepovers out from the walls it lies; cut from the highest down.
+    level: usize,
+    fixed: bool,
+}
+
+/// One region of one roughing layer: what to cut there, and the region it lies under a layer up.
+struct Node {
+    layer: u32,
+    parent: Option<usize>,
+    at: [f64; 2],
+    routes: Vec<Route>,
+}
+
+/// Cells over the stock and a tool's radius round it, so rings can start outside the stock.
+struct Grid {
+    x0: f64,
+    y0: f64,
+    nx: usize,
+    ny: usize,
+    res: f64,
+}
+
+impl Grid {
+    fn x(&self, i: usize) -> f64 {
+        self.x0 + i as f64 * self.res
+    }
+
+    fn y(&self, j: usize) -> f64 {
+        self.y0 + j as f64 * self.res
+    }
+
+    /// The index of the cell nearest (x, y), on the grid's edge if off it.
+    fn cell(&self, x: f64, y: f64) -> usize {
+        let i = ((x - self.x0) / self.res).round().clamp(0.0, (self.nx - 1) as f64) as usize;
+        let j = ((y - self.y0) / self.res).round().clamp(0.0, (self.ny - 1) as f64) as usize;
+        j * self.nx + i
+    }
+
+    /// `v` (one value a cell, in rows of `nx`) between cells, bilinear.
+    fn sample(&self, v: &[f64], x: f64, y: f64) -> f64 {
+        let fx = ((x - self.x0) / self.res).clamp(0.0, (self.nx - 1) as f64);
+        let fy = ((y - self.y0) / self.res).clamp(0.0, (self.ny - 1) as f64);
+        let (i, j) = ((fx.floor() as usize).min(self.nx.saturating_sub(2)), (fy.floor() as usize).min(self.ny.saturating_sub(2)));
+        let (tx, ty) = (fx - i as f64, fy - j as f64);
+        let at = |i: usize, j: usize| v[j.min(self.ny - 1) * self.nx + i.min(self.nx - 1)];
+        let a = at(i, j) * (1.0 - tx) + at(i + 1, j) * tx;
+        let b = at(i, j + 1) * (1.0 - tx) + at(i + 1, j + 1) * tx;
+        a * (1.0 - ty) + b * ty
+    }
+
+    /// `v` as rows, for [`contours`].
+    fn rows(&self, v: &[f64]) -> Vec<Vec<f64>> {
+        v.chunks(self.nx).map(|r| r.to_vec()).collect()
+    }
+}
+
+/// Z-level roughing, layer by layer from the top: rows across the stock, or rings round the walls
+/// (see [`rings`]). Each layer splits into the separate regions the tool can get round at its
+/// depth, and these are cut depth first: a region, then all that lies under it, then the next,
+/// so one pocket is taken down to its floor before the tool goes over to another. The feed eases
+/// off where more of the tool is in material than the stepover puts there. Returns the places
+/// left uncut.
+fn rough(path: &mut Path, c: &Ctx, setup: &Setup, near: &dyn Fn(f64, f64) -> bool, deepest: f64, layer: &mut u32, of: f64) -> Result<usize, String> {
+    let (p, res) = (c.pass, c.res);
+    let [sx, sy, _] = setup.stock;
+    let e = p.d / 2.0 + 2.0 * res;
+    let g = Grid { x0: -e, y0: -e, nx: ((sx + 2.0 * e) / res).ceil() as usize + 1, ny: ((sy + 2.0 * e) / res).ceil() as usize + 1, res };
+    let xy = |k: usize| (g.x(k % g.nx), g.y(k / g.nx));
+    // Where the tool's tip may go at each cell, and how high the material it would touch there
+    // stands (none away from the part when the passes keep near it).
+    let cl: Vec<f64> = (0..g.nx * g.ny).map(|k| { let (x, y) = xy(k); c.cutter.z(c.obstacles, x, y) + p.leave }).collect();
+    let material: Vec<f64> = (0..g.nx * g.ny).map(|k| { let (x, y) = xy(k); if near(x, y) { c.cutter.z(c.stock, x, y) } else { f64::NEG_INFINITY } }).collect();
+    // Rows: as far apart as the stepover, on the stock's own columns.
+    let xs: Vec<f64> = (0..=(sx / res).ceil() as usize).map(|i| (i as f64 * res).min(sx)).collect();
+    let ys: Vec<f64> = (0..=(sy / p.stepover).ceil() as usize).map(|k| (k as f64 * p.stepover).min(sy)).collect();
+    let row_cl: Vec<Vec<f64>> = if p.rings { Vec::new() } else { ys.iter().map(|&y| xs.iter().map(|&x| c.cutter.z(c.obstacles, x, y) + p.leave).collect()).collect() };
+
+    let mut nodes: Vec<Node> = Vec::new();
+    // each cell's node a layer up, usize::MAX where the tool did not fit
+    let mut above: Option<Vec<usize>> = None;
+    let mut z = 0.0;
+    while z > deepest + 1e-9 {
+        z = (z - p.step_down).max(deepest);
+        setup.tell((c.n as f64 + z / deepest.min(-1e-9)) / of, || format!("{}: {} at Z {z:.2}", p.tool_name, crate::op_label(p.op)))?;
+        let free: Vec<bool> = cl.iter().map(|&v| v <= z + 1e-9).collect();
+        let (labels, count) = regions(&free, g.nx, g.ny);
+        let base = nodes.len();
+        nodes.extend((0..count).map(|_| Node { layer: *layer, parent: None, at: [0.0; 2], routes: Vec::new() }));
+        let mut seen = vec![false; count];
+        for (k, &l) in labels.iter().enumerate() {
+            if l == usize::MAX || seen[l] {
+                continue;
+            }
+            seen[l] = true;
+            let (x, y) = xy(k);
+            nodes[base + l].at = [x, y];
+            // a region at this depth lies wholly inside one a layer up: the tool fitted there too
+            nodes[base + l].parent = above.as_ref().map(|a| a[k]).filter(|&u| u != usize::MAX);
+        }
+        let routes = if p.rings {
+            rings(c, &g, &cl, &material, &free, z, setup.stock)
+        } else {
+            // Runs: where the tool fits at this depth and stock is still there.
+            let mut runs = Vec::new();
+            for (r, &y) in ys.iter().enumerate() {
+                let mut from = None;
+                for i in 0..=xs.len() {
+                    let cut = i < xs.len() && row_cl[r][i] <= z + 1e-9 && c.cutter.z(c.stock, xs[i], y) > z + 1e-3 && near(xs[i], y);
+                    match (cut, from) {
+                        (true, None) => from = Some(i),
+                        (false, Some(s)) => {
+                            runs.push(Route { pts: vec![[xs[s], y, z], [xs[i - 1], y, z]], closed: false, level: 0, fixed: false });
+                            from = None;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            runs
+        };
+        for r in routes {
+            // its region: where the tool fits at any of its points
+            let l = r.pts.iter().map(|q| labels[g.cell(q[0], q[1])]).find(|&l| l != usize::MAX);
+            if let Some(l) = l {
+                nodes[base + l].routes.push(r);
+            }
+        }
+        above = Some(labels.iter().map(|&l| if l == usize::MAX { l } else { base + l }).collect());
+        *layer += 1;
+    }
+
+    let mut kids: Vec<Vec<usize>> = vec![Vec::new(); nodes.len()];
+    let mut roots = Vec::new();
+    for (k, nd) in nodes.iter().enumerate() {
+        match nd.parent {
+            Some(u) => kids[u].push(k),
+            None => roots.push(k),
+        }
+    }
+    let mut live = c.stock.copy();
+    let nominal = nominal_share(c.cutter, p.stepover, step(c), res);
+    let mut upto = path.moves.len();
+    let mut skipped = 0;
+    // Depth first: of the regions still to do at a level, the nearest, then all under it.
+    let mut todo = vec![roots];
+    while let Some(top) = todo.last_mut() {
+        if top.is_empty() {
+            todo.pop();
+            continue;
+        }
+        let cur = path.at().unwrap_or([0.0; 3]);
+        let rep = |id: usize| nodes[id].routes.first().map_or(nodes[id].at, |r| [r.pts[0][0], r.pts[0][1]]);
+        let k = (0..top.len()).min_by(|&a, &b| dist2(rep(top[a]), cur).total_cmp(&dist2(rep(top[b]), cur))).unwrap_or(0);
+        let id = top.swap_remove(k);
+        let routes = std::mem::take(&mut nodes[id].routes);
+        skipped += cut_routes(path, c, &mut live, &mut upto, routes, nodes[id].layer, nominal);
+        todo.push(std::mem::take(&mut kids[id]));
+    }
+    Ok(skipped)
+}
+
+/// The routes of one roughing layer at `z` as rings: lines at whole stepovers from the walls
+/// (where the tool may not go at this depth), cut from the farthest in towards the walls, so each
+/// takes one stepover of material and the tool is never buried. Where they run off the stock the
+/// tool comes in from outside it. With no walls at this depth (above the part) the stock's edges
+/// a tool's radius out stand in for them, and the rings work from the middle out. Each runs with
+/// the walls on its right: climb milling, with the spindle turning clockwise.
+fn rings(c: &Ctx, g: &Grid, cl: &[f64], material: &[f64], free: &[bool], z: f64, stock: [f64; 3]) -> Vec<Route> {
+    let (p, res) = (c.pass, c.res);
+    let r = p.d / 2.0;
+    let has = |k: usize| free[k] && material[k] > z + 1e-3;
+    if !(0..free.len()).any(has) {
+        return Vec::new();
+    }
+    let mut wall: Vec<bool> = free.iter().map(|f| !f).collect();
+    let open = !wall.iter().any(|w| *w);
+    if open {
+        for (k, w) in wall.iter_mut().enumerate() {
+            let (x, y) = (g.x(k % g.nx), g.y(k / g.nx));
+            *w = x < -r + 1e-9 || y < -r + 1e-9 || x > stock[0] + r - 1e-9 || y > stock[1] + r - 1e-9;
+        }
+    }
+    let dist = edt(&wall, g.nx, g.ny, res);
+    // Out to where the farthest material still lies within the tool's reach of the last ring.
+    let dmax = (0..free.len()).filter(|&k| has(k)).map(|k| dist[k]).fold(0.0, f64::max);
+    let top_k = ((dmax - r).max(0.0) / p.stepover).ceil() as usize;
+    let xs: Vec<f64> = (0..g.nx).map(|i| g.x(i)).collect();
+    let ys: Vec<f64> = (0..g.ny).map(|j| g.y(j)).collect();
+    let neg = g.rows(&dist.iter().map(|d| -d).collect::<Vec<_>>());
+    let wet = |q: &[f64; 2]| material[g.cell(q[0], q[1])] > z + 1e-3;
+    let mut out = Vec::new();
+    for k in (0..=top_k).rev() {
+        let loops = if k == 0 {
+            if open {
+                continue;
+            }
+            // at the walls themselves: where the tool just touches, found on the part
+            contours(&g.rows(cl), &xs, &ys, z, &|x, y| c.cutter.z(c.obstacles, x, y) + p.leave)
+        } else {
+            let d = k as f64 * p.stepover;
+            contours(&neg, &xs, &ys, -d, &|x, y| -g.sample(&dist, x, y))
+        };
+        for mut lp in loops {
+            orient(&mut lp, &|x, y| g.sample(&dist, x, y), res);
+            let closed = lp.len() > 3 && (lp[0][0] - lp[lp.len() - 1][0]).abs() < 1e-6 && (lp[0][1] - lp[lp.len() - 1][1]).abs() < 1e-6;
+            for (piece, whole) in pieces(&lp, closed, &wet) {
+                out.push(Route { pts: piece.iter().map(|q| [q[0], q[1], z]).collect(), closed: whole, level: k, fixed: true });
+            }
+        }
+    }
+    out
+}
+
+/// The stretches of `lp` where `wet` holds, each with one point more at either end so the tool
+/// starts and ends them clear of material; a closed loop wet all round comes back whole (true).
+fn pieces(lp: &[[f64; 2]], closed: bool, wet: &dyn Fn(&[f64; 2]) -> bool) -> Vec<(Vec<[f64; 2]>, bool)> {
+    let pts = if closed { &lp[..lp.len() - 1] } else { lp };
+    let n = pts.len();
+    let w: Vec<bool> = pts.iter().map(wet).collect();
+    if n < 2 || !w.iter().any(|b| *b) {
+        return Vec::new();
+    }
+    if closed && w.iter().all(|b| *b) {
+        return vec![(lp.to_vec(), true)];
+    }
+    // From a dry point all the way round, or along from the start.
+    let (s, len) = if closed { (w.iter().position(|b| !b).unwrap_or(0), n) } else { (0, n) };
+    let at = |i: usize| if closed { (s + i) % n } else { i };
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < len {
+        if !w[at(i)] {
+            i += 1;
+            continue;
+        }
+        let a = i;
+        while i < len && w[at(i)] {
+            i += 1;
+        }
+        let from = if a > 0 || closed { a.saturating_sub(1) } else { a };
+        let to = if i < len { i } else if closed { len } else { len - 1 };
+        let piece: Vec<[f64; 2]> = (from..=to).map(|k| pts[at(k)]).collect();
+        if piece.len() >= 2 {
+            out.push((piece, false));
+        }
+    }
+    out
+}
+
+/// Turns `lp` round if need be so that what lies nearer the walls (lower `depth`) is on its right.
+fn orient(lp: &mut [[f64; 2]], depth: &dyn Fn(f64, f64) -> f64, h: f64) {
+    let mut vote = 0.0;
+    for w in lp.windows(2).step_by((lp.len() / 16).max(1)) {
+        let t = [w[1][0] - w[0][0], w[1][1] - w[0][1]];
+        let len = (t[0] * t[0] + t[1] * t[1]).sqrt();
+        if len < 1e-9 {
+            continue;
+        }
+        let right = [t[1] / len * h, -t[0] / len * h];
+        let m = [(w[0][0] + w[1][0]) / 2.0, (w[0][1] + w[1][1]) / 2.0];
+        vote += depth(m[0] + right[0], m[1] + right[1]) - depth(m[0] - right[0], m[1] - right[1]);
+    }
+    if vote > 0.0 {
+        lp.reverse();
+    }
+}
+
+/// Labels the 4-connected regions of `free` cells: each cell's region, usize::MAX where not free,
+/// and how many there are.
+fn regions(free: &[bool], nx: usize, ny: usize) -> (Vec<usize>, usize) {
+    let mut label = vec![usize::MAX; free.len()];
+    let mut count = 0;
+    let mut stack = Vec::new();
+    for s in 0..free.len() {
+        if !free[s] || label[s] != usize::MAX {
+            continue;
+        }
+        label[s] = count;
+        stack.push(s);
+        while let Some(k) = stack.pop() {
+            let (i, j) = (k % nx, k / nx);
+            let mut go = |m: usize| {
+                if free[m] && label[m] == usize::MAX {
+                    label[m] = count;
+                    stack.push(m);
+                }
+            };
+            if i > 0 {
+                go(k - 1);
+            }
+            if i + 1 < nx {
+                go(k + 1);
+            }
+            if j > 0 {
+                go(k - nx);
+            }
+            if j + 1 < ny {
+                go(k + nx);
+            }
+        }
+        count += 1;
+    }
+    (label, count)
+}
+
+/// Each cell's distance to the nearest `wall` cell, mm: the exact Euclidean transform
+/// (Felzenszwalb and Huttenlocher), by columns then rows.
+fn edt(wall: &[bool], nx: usize, ny: usize, res: f64) -> Vec<f64> {
+    const FAR: f64 = 1e12;
+    fn pass(f: &[f64], out: &mut [f64]) {
+        let n = f.len();
+        let (mut v, mut zb) = (vec![0usize; n], vec![0.0f64; n + 1]);
+        let mut k = 0;
+        zb[0] = f64::NEG_INFINITY;
+        zb[1] = f64::INFINITY;
+        for q in 1..n {
+            let s = loop {
+                let r = v[k];
+                let s = ((f[q] + (q * q) as f64) - (f[r] + (r * r) as f64)) / (2 * q - 2 * r) as f64;
+                if s <= zb[k] && k > 0 {
+                    k -= 1;
+                } else {
+                    break s;
+                }
+            };
+            k += 1;
+            v[k] = q;
+            zb[k] = s;
+            zb[k + 1] = f64::INFINITY;
+        }
+        k = 0;
+        for (q, o) in out.iter_mut().enumerate() {
+            while zb[k + 1] < q as f64 {
+                k += 1;
+            }
+            let r = v[k];
+            *o = (q as f64 - r as f64).powi(2) + f[r];
+        }
+    }
+    let mut d: Vec<f64> = wall.iter().map(|&w| if w { 0.0 } else { FAR }).collect();
+    let (mut col, mut out) = (vec![0.0; ny], vec![0.0; ny]);
+    for i in 0..nx {
+        (0..ny).for_each(|j| col[j] = d[j * nx + i]);
+        pass(&col, &mut out);
+        (0..ny).for_each(|j| d[j * nx + i] = out[j]);
+    }
+    let mut row = vec![0.0; nx];
+    for j in 0..ny {
+        pass(&d[j * nx..(j + 1) * nx], &mut row);
+        d[j * nx..(j + 1) * nx].copy_from_slice(&row);
+    }
+    d.iter().map(|v| v.sqrt() * res).collect()
+}
+
+/// Cut one region's routes: rings from the outermost in, each level nearest first, linked without
+/// lifting where the way to the next is short and clear.
+fn cut_routes(path: &mut Path, c: &Ctx, live: &mut Heightmap, upto: &mut usize, mut routes: Vec<Route>, layer: u32, nominal: f64) -> usize {
+    let p = c.pass;
+    routes.sort_by_key(|r| std::cmp::Reverse(r.level));
+    let mut skipped = 0;
+    let mut down = false;
+    while !routes.is_empty() {
+        let level = routes[0].level;
+        let here = routes.iter().take_while(|r| r.level == level).count();
+        let cur = path.at();
+        let dist = |q: [f64; 3]| cur.map_or(0.0, |c| ((q[0] - c[0]).powi(2) + (q[1] - c[1]).powi(2)).sqrt());
+        let mut best: Option<(bool, f64, usize, usize, bool)> = None; // (linked, distance, route, start, reversed)
+        for (k, r) in routes[..here].iter().enumerate() {
+            let starts = if r.closed {
+                vec![((0..r.pts.len()).min_by(|&a, &b| dist(r.pts[a]).total_cmp(&dist(r.pts[b]))).unwrap_or(0), false)]
+            } else if r.fixed {
+                vec![(0, false)]
+            } else {
+                vec![(0, false), (r.pts.len() - 1, true)]
+            };
+            for (i, rev) in starts {
+                let q = r.pts[i];
+                let d = dist(q);
+                let linked = down && d <= p.stepover * 1.5 + c.res && cur.is_some_and(|a| c.clear(a, q, q[2] - p.leave));
+                if best.is_none_or(|(bl, bd, ..)| (linked && !bl) || (linked == bl && d < bd)) {
+                    best = Some((linked, d, k, i, rev));
+                }
+            }
+        }
+        let Some((linked, _, k, i, rev)) = best else { break };
+        let r = routes.remove(k);
+        let route: Vec<[f64; 3]> = if r.closed {
+            let ring = &r.pts[..r.pts.len() - 1];
+            let i = i % ring.len();
+            let mut v: Vec<[f64; 3]> = ring[i..].iter().chain(&ring[..i]).copied().collect();
+            v.push(v[0]);
+            v
+        } else if rev {
+            r.pts.iter().rev().copied().collect()
+        } else {
+            r.pts
+        };
+        if linked {
+            cut_to(path, c, live, upto, route[0], layer, nominal);
+        } else {
+            // in over what is really left, this pass's own cuts taken out
+            let now = Ctx { stock: &*live, ..*c };
+            if !path.enter(&now, &route, layer) {
+                skipped += 1;
+                continue;
+            }
+        }
+        for &q in &route[1..] {
+            cut_to(path, c, live, upto, q, layer, nominal);
+        }
+        down = true;
+    }
+    skipped
+}
+
+/// Cut from where the tool is to `to`, keeping `live` (the stock as this pass leaves it) up to
+/// date and easing the feed wherever more of the tool's leading half meets material than the
+/// pass's stepover would put there (`nominal`): a full-width slot, a corner.
+fn cut_to(path: &mut Path, c: &Ctx, live: &mut Heightmap, upto: &mut usize, to: [f64; 3], layer: u32, nominal: f64) {
+    // what the tool did since the last cut here (getting in), into the map first
+    for k in (*upto).max(1)..path.moves.len() {
+        if !path.moves[k].rapid {
+            stamp_line(c.cutter, live, path.moves[k - 1].p, path.moves[k].p, c.res);
+        }
+    }
+    let Some(from) = path.at() else {
+        path.push(false, to, layer, c.n);
+        *upto = path.moves.len();
+        return;
+    };
+    let (dx, dy) = (to[0] - from[0], to[1] - from[1]);
+    let len = (dx * dx + dy * dy).sqrt();
+    if len < 1e-9 {
+        path.feed = 1.0;
+        path.push(false, to, layer, c.n);
+        stamp_line(c.cutter, live, from, to, c.res);
+        *upto = path.moves.len();
+        return;
+    }
+    let k = (len / step(c)).ceil() as usize;
+    let mut last = from;
+    for s in 1..=k {
+        let t = s as f64 / k as f64;
+        let q = [from[0] + dx * t, from[1] + dy * t, from[2] + (to[2] - from[2]) * t];
+        path.feed = feed_for(engaged(c.cutter, live, last, q), nominal);
+        path.push(false, q, layer, c.n);
+        stamp_line(c.cutter, live, last, q, c.res);
+        last = q;
+    }
+    path.feed = 1.0;
+    *upto = path.moves.len();
+}
+
+/// How far apart [`cut_to`] looks at what the tool meets.
+fn step(c: &Ctx) -> f64 {
+    c.res.max(c.pass.d / 8.0)
+}
+
+/// Moving from a to b: of the ground the tool newly sweeps (under it at b, not at a), the share
+/// with material on it in `live`: about the stepover over the diameter cutting along a wall, all
+/// of it in a slot.
+fn engaged(cutter: &Cutter, live: &Heightmap, a: [f64; 3], b: [f64; 3]) -> f64 {
+    let (i, j) = live.cell(b[0], b[1]);
+    let (mut new, mut hit) = (0usize, 0usize);
+    for &(di, dj, drop) in &cutter.kernel {
+        let (x, y) = (live.lo[0] + (i + di) as f64 * live.res, live.lo[1] + (j + dj) as f64 * live.res);
+        if (x - a[0]).powi(2) + (y - a[1]).powi(2) <= cutter.reach * cutter.reach {
+            continue;
+        }
+        new += 1;
+        if live.at(i + di, j + dj) > b[2] + drop + 1e-3 {
+            hit += 1;
+        }
+    }
+    if new == 0 { 0.0 } else { hit as f64 / new as f64 }
+}
+
+/// The share [`engaged`] gives moving `step` along a wall of material `stepover` in.
+fn nominal_share(cutter: &Cutter, stepover: f64, step: f64, res: f64) -> f64 {
+    let (mut new, mut hit) = (0usize, 0usize);
+    for &(di, dj, _) in &cutter.kernel {
+        let (x, y) = (di as f64 * res + step, dj as f64 * res);
+        if x * x + y * y <= cutter.reach * cutter.reach {
+            continue;
+        }
+        new += 1;
+        if y >= cutter.reach - stepover {
+            hit += 1;
+        }
+    }
+    hit as f64 / new.max(1) as f64
+}
+
+/// The share of the feed rate for a cut meeting `share` of material where `nominal` is what the
+/// pass's numbers are for: full feed up to a little over it, then down with the square root (a
+/// full slot at 40% stepover comes to about 60%), never under 60%, in steps of 5%.
+fn feed_for(share: f64, nominal: f64) -> f64 {
+    if share <= nominal * 1.15 + 1e-9 {
+        return 1.0;
+    }
+    let f = (nominal / share).sqrt().max(0.6);
+    (f * 20.0).floor() / 20.0
+}
+
+/// Cut `live` down along the tool going straight from a to b.
+fn stamp_line(cutter: &Cutter, live: &mut Heightmap, a: [f64; 3], b: [f64; 3], res: f64) {
+    let len = ((b[0] - a[0]).powi(2) + (b[1] - a[1]).powi(2)).sqrt();
+    let k = (len / res).ceil().max(1.0) as usize;
+    for s in 0..=k {
+        let t = s as f64 / k as f64;
+        cutter.stamp(live, [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t]);
+    }
+}
+
+/// Each sharp turn (45° or more) between two cutting moves at one depth, from `from` on, cut as an
+/// arc of radius `rho` tangent to both, where both are long enough for it, `room` passes the
+/// corner and `ok` every piece of the arc. The arc cuts inside the corner, so it never reaches further than the corner.
+fn round_corners(moves: &mut Vec<Move>, from: usize, rho: f64, res: f64, ok: &dyn Fn([f64; 3], [f64; 3]) -> bool, room: &dyn Fn([f64; 3]) -> bool) {
+    if rho < res / 2.0 || moves.len() < from + 3 {
+        return;
+    }
+    let mut out: Vec<Move> = moves[..from + 1].to_vec();
+    for idx in from + 1..moves.len() {
+        let m = moves[idx];
+        let rounded = (|| {
+            let next = moves.get(idx + 1)?;
+            let prev = moves[idx - 1];
+            if m.rapid || next.rapid || m.pass != next.pass || m.layer != next.layer || (prev.p[2] - m.p[2]).abs() > 1e-6 || (next.p[2] - m.p[2]).abs() > 1e-6 {
+                return None;
+            }
+            let (a, b, q) = (prev.p, m.p, next.p);
+            let (l1, l2) = (((b[0] - a[0]).powi(2) + (b[1] - a[1]).powi(2)).sqrt(), ((q[0] - b[0]).powi(2) + (q[1] - b[1]).powi(2)).sqrt());
+            if l1 < 1e-9 || l2 < 1e-9 {
+                return None;
+            }
+            let u = [(b[0] - a[0]) / l1, (b[1] - a[1]) / l1];
+            let v = [(q[0] - b[0]) / l2, (q[1] - b[1]) / l2];
+            let turn = (u[0] * v[0] + u[1] * v[1]).clamp(-1.0, 1.0).acos();
+            if turn < 45f64.to_radians() || turn > 179f64.to_radians() || !room(b) {
+                return None;
+            }
+            let t = rho * (turn / 2.0).tan();
+            if t > 0.45 * l1.min(l2) {
+                return None;
+            }
+            let left = u[0] * v[1] - u[1] * v[0] > 0.0;
+            let nrm = if left { [-u[1], u[0]] } else { [u[1], -u[0]] };
+            let p1 = [b[0] - u[0] * t, b[1] - u[1] * t];
+            let centre = [p1[0] + nrm[0] * rho, p1[1] + nrm[1] * rho];
+            let a0 = (p1[1] - centre[1]).atan2(p1[0] - centre[0]);
+            let steps = ((turn / 15f64.to_radians()).ceil() as usize).max(2);
+            let sign = if left { 1.0 } else { -1.0 };
+            let arc: Vec<[f64; 3]> = (0..=steps)
+                .map(|s| {
+                    let ang = a0 + sign * turn * s as f64 / steps as f64;
+                    [centre[0] + rho * ang.cos(), centre[1] + rho * ang.sin(), b[2]]
+                })
+                .collect();
+            arc.windows(2).all(|w| ok(w[0], w[1])).then_some(arc)
+        })();
+        match rounded {
+            Some(arc) => out.extend(arc.into_iter().map(|p| Move { p, ..m })),
+            None => out.push(m),
+        }
+    }
+    *moves = out;
 }
 
 fn dist2(a: [f64; 2], b: [f64; 3]) -> f64 {
@@ -1552,7 +2224,7 @@ pub fn stats(moves: &[Move], passes: &[Pass], rapid_rate: f64) -> (f64, f64, f64
             cut += d;
             let vertical = (w[1].p[0] - w[0].p[0]).abs() < 1e-6 && (w[1].p[1] - w[0].p[1]).abs() < 1e-6;
             let p = &passes[w[1].pass];
-            min += d / if vertical { p.plunge } else { p.feed };
+            min += d / if vertical { p.plunge } else { p.feed * w[1].feed };
         }
     }
     (cut, rapid, min)
@@ -1578,10 +2250,117 @@ pub(crate) mod tests {
             stepover,
             leave,
             shallow_only: false,
+            rings: false,
+            rows: Rows::Auto,
+            one_way: false,
             feed: 1000.0,
             plunge: 300.0,
             rpm: 10000.0,
         }
+    }
+
+    /// Rings: the same block, roughed in rings, is left standing, roughed to the floor, and a
+    /// second pass finds nothing left; every ring runs climb, the block on its right.
+    #[test]
+    fn rings_leave_the_block_standing() {
+        let (lo, hi, top, bot) = (5.0, 15.0, 0.0, -5.0);
+        let tris = box_tris([lo, lo, bot], [hi, hi, top]);
+        let setup = Setup { stock: [20.0, 20.0, 5.0], floor: bot, safe_z: 5.0, res: 0.2, ..Default::default() };
+        let rough = Pass { rings: true, ..pass(OpKind::Rough, 3.175, 1.27, 0.0) };
+        let moves = plan(&tris, &[], &setup, std::slice::from_ref(&rough)).unwrap().moves;
+        let r = rough.d / 2.0;
+        let mut deepest = 0.0f64;
+        for m in moves.iter().filter(|m| m.p[2] < top - 1e-6) {
+            let dx = (lo - m.p[0]).max(m.p[0] - hi).max(0.0);
+            let dy = (lo - m.p[1]).max(m.p[1] - hi).max(0.0);
+            assert!((dx * dx + dy * dy).sqrt() >= r - setup.res, "gouge at {:?}", m.p);
+            deepest = deepest.min(m.p[2]);
+        }
+        assert!((deepest - bot).abs() < 1e-9, "roughing stopped at {deepest}");
+        // round the block clockwise: turning right, seen from above
+        let (mut cw, mut ccw) = (0, 0);
+        for w in moves.windows(2).filter(|w| !w[1].rapid && w[0].p[2] < -1e-6 && (w[0].p[2] - w[1].p[2]).abs() < 1e-9) {
+            let o = [w[0].p[0] - 10.0, w[0].p[1] - 10.0];
+            let t = [w[1].p[0] - w[0].p[0], w[1].p[1] - w[0].p[1]];
+            if o[0] * t[1] - o[1] * t[0] < 0.0 { cw += 1 } else { ccw += 1 }
+        }
+        assert!(cw > 4 * ccw, "rings not climb: {cw} clockwise, {ccw} the other way");
+        let twice = plan(&tris, &[], &setup, &[rough.clone(), rough.clone()]).unwrap().moves;
+        let again: Vec<_> = twice.iter().filter(|m| m.pass == 1 && !m.rapid && m.p[2] < -1e-6).collect();
+        assert!(again.is_empty(), "second pass recut cleared stock: {} moves, first {:?}", again.len(), again.first());
+    }
+
+    /// Two pockets in a plate: each is roughed to its floor before the tool goes to the other.
+    #[test]
+    fn pockets_are_cut_one_at_a_time() {
+        let boxes = [
+            ([0.0, 0.0, -5.0], [40.0, 5.0, 0.0]),
+            ([0.0, 15.0, -5.0], [40.0, 20.0, 0.0]),
+            ([0.0, 5.0, -5.0], [5.0, 15.0, 0.0]),
+            ([15.0, 5.0, -5.0], [25.0, 15.0, 0.0]),
+            ([35.0, 5.0, -5.0], [40.0, 15.0, 0.0]),
+            ([5.0, 5.0, -5.0], [15.0, 15.0, -3.0]),
+            ([25.0, 5.0, -5.0], [35.0, 15.0, -3.0]),
+        ];
+        let tris: Vec<Tri> = boxes.iter().flat_map(|(a, b)| box_tris(*a, *b)).collect();
+        let setup = Setup { stock: [40.0, 20.0, 5.0], floor: -5.0, safe_z: 5.0, res: 0.2, ..Default::default() };
+        for rings in [true, false] {
+            let rough = Pass { rings, ..pass(OpKind::Rough, 3.0, 1.2, 0.0) };
+            let moves = plan(&tris, &[], &setup, &[rough]).unwrap().moves;
+            let sides: Vec<bool> = moves.iter().filter(|m| !m.rapid && m.p[2] < -1e-6).map(|m| m.p[0] < 20.0).collect();
+            assert!(sides.iter().any(|s| *s) && sides.iter().any(|s| !*s), "rings {rings}: not both pockets");
+            let switches = sides.windows(2).filter(|w| w[0] != w[1]).count();
+            assert_eq!(switches, 1, "rings {rings}: went between the pockets {switches} times");
+            assert!(moves.iter().filter(|m| !m.rapid).all(|m| m.p[2] >= -3.0 - 1e-9), "rings {rings}: below a pocket floor");
+        }
+    }
+
+    /// The feed eases where the tool is buried: rows slot the first row of each layer at full
+    /// width, so some of their cutting is slowed; rings take a stepover at a time and slow far less.
+    #[test]
+    fn feed_eases_where_the_tool_is_buried() {
+        let tris = box_tris([8.0, 8.0, -4.0], [12.0, 12.0, 0.0]);
+        let setup = Setup { stock: [20.0, 20.0, 4.0], floor: -4.0, safe_z: 5.0, res: 0.2, ..Default::default() };
+        let slowed = |rings: bool| {
+            let rough = Pass { rings, ..pass(OpKind::Rough, 4.0, 1.6, 0.0) };
+            let moves = plan(&tris, &[], &setup, &[rough]).unwrap().moves;
+            let (mut slow, mut all) = (0.0, 0.0);
+            for w in moves.windows(2).filter(|w| !w[1].rapid && (w[0].p[2] - w[1].p[2]).abs() < 1e-9) {
+                let d = ((w[1].p[0] - w[0].p[0]).powi(2) + (w[1].p[1] - w[0].p[1]).powi(2)).sqrt();
+                all += d;
+                if w[1].feed < 0.99 {
+                    assert!(w[1].feed >= 0.6 - 1e-9, "feed share {} under 60%", w[1].feed);
+                    slow += d;
+                }
+            }
+            slow / all
+        };
+        let (rows, rings) = (slowed(false), slowed(true));
+        assert!(rows > 0.05, "rows: only {rows:.3} of the cut slowed, though each layer starts with a slot");
+        assert!(rings < rows / 2.0, "rings slowed {rings:.3} of the cut, rows {rows:.3}");
+    }
+
+    /// Finishing rows run the way asked: along Y, the cutting is mostly along Y.
+    #[test]
+    fn finish_rows_run_the_way_asked() {
+        let tris = box_tris([2.0, 2.0, -3.0], [18.0, 8.0, -1.0]);
+        let setup = Setup { stock: [20.0, 10.0, 3.0], floor: -3.0, safe_z: 5.0, res: 0.2, ..Default::default() };
+        let along = |rows: Rows| {
+            let fin = Pass { rows, ..pass(OpKind::Finish, 2.0, 1.0, 0.0) };
+            let moves = plan(&tris, &[], &setup, &[fin]).unwrap().moves;
+            let (mut x, mut y) = (0.0, 0.0);
+            for w in moves.windows(2).filter(|w| !w[1].rapid) {
+                x += (w[1].p[0] - w[0].p[0]).abs();
+                y += (w[1].p[1] - w[0].p[1]).abs();
+            }
+            (x, y)
+        };
+        let (x, y) = along(Rows::Y);
+        assert!(y > 3.0 * x, "along Y: {x:.0} mm in X, {y:.0} in Y");
+        let (x, y) = along(Rows::Auto);
+        assert!(x > 3.0 * y, "auto, the part longer in X: {x:.0} mm in X, {y:.0} in Y");
+        let (cx, cy) = along(Rows::Cross);
+        assert!(cx > 0.8 * x && cy > 0.8 * along(Rows::Y).1, "cross: {cx:.0} in X, {cy:.0} in Y");
     }
 
     /// A 10 x 10 x 5 block in 20 x 20 stock: no cut below the top may come within the tool's
@@ -1648,7 +2427,7 @@ pub(crate) mod tests {
         let c = Ctx { obstacles: &obstacles, stock: &stock, cutter: &cutter, pass: &p, n: 0, safe: 5.0, res };
         // the tool down at Z -9 left of the post; the run along Y 55 starts at its near end,
         // X 10, and goes 80 mm right through material 1 mm above the cut
-        let mut path = Path { moves: vec![Move { rapid: false, p: [10.0, 30.0, -9.0], layer: 0, pass: 0 }] };
+        let mut path = Path { moves: vec![Move { rapid: false, p: [10.0, 30.0, -9.0], layer: 0, pass: 0, feed: 1.0 }], feed: 1.0 };
         let route = [[10.0, 55.0, -9.0], [90.0, 55.0, -9.0]];
         assert!(path.enter(&c, &route, 0));
         let r = p.d / 2.0;
