@@ -92,7 +92,7 @@ impl App {
                 });
             });
             ui.add_space(8.0);
-            for (tab, name) in [(Tab::Cam, "CAM"), (Tab::Device, "Device")] {
+            for (tab, name) in [(Tab::Cam, "Plan"), (Tab::Device, "Run")] {
                 let on = self.tab == tab;
                 let text = egui::RichText::new(name).strong().color(if on { theme::on_accent() } else { theme::ink() });
                 let b = egui::Button::new(text).fill(if on { theme::accent() } else { Color32::TRANSPARENT }).min_size(vec2(90.0, 26.0));
@@ -167,34 +167,41 @@ impl App {
         });
     }
 
-    pub(crate) fn rail_ui(&mut self, ui: &mut egui::Ui) {
-        ui.vertical_centered(|ui| {
-            ui.add_space(6.0);
-            let has = self.model.is_some() && !self.previewing;
-            for (tool, icon, label) in [(Rail::Objects, Icon::Objects, "Objects")] {
-                if theme::rail_button(ui, icon, label, self.rail == Some(tool), true).clicked() {
-                    self.rail = if self.rail == Some(tool) { None } else { Some(tool) };
+    /// The tools for the part, as a bar floating at the top of the 3D view: parts and open,
+    /// the transforms (each opens its panel below the bar), then undo, redo and fit.
+    fn tool_bar(&mut self, ui: &mut egui::Ui, view: Rect) {
+        let has = self.model.is_some() && !self.previewing;
+        // 10 buttons of 34, 2 apart, two dividers, the frame's margin
+        let size = vec2(10.0 * 34.0 + 11.0 * 2.0 + 2.0 * 10.0 + 2.0 * 6.0, 44.0);
+        let area = Rect::from_min_size(pos2(view.center().x - size.x / 2.0, view.top() + 10.0), size);
+        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(area));
+        egui::Frame::new().fill(theme::panel()).corner_radius(12.0).stroke(Stroke::new(1.0, theme::line())).inner_margin(5.0).shadow(egui::Shadow { offset: [0, 2], blur: 10, spread: 0, color: Color32::from_black_alpha(30) }).show(&mut child, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                let toggle = |ui: &mut egui::Ui, me: &mut Self, tool: Rail, icon: Icon, hint: &str, enabled: bool| {
+                    if theme::bar_button(ui, icon, hint, me.rail == Some(tool), enabled).clicked() {
+                        me.rail = if me.rail == Some(tool) { None } else { Some(tool) };
+                    }
+                };
+                toggle(ui, self, Rail::Objects, Icon::Objects, "Parts in the job", true);
+                if theme::bar_button(ui, Icon::Open, "Open a model", false, !self.previewing).clicked() {
+                    self.open_model_dialog();
                 }
-            }
-            if theme::rail_button(ui, Icon::Open, "Add", false, !self.previewing).on_hover_text("Open a model").clicked() {
-                self.open_model_dialog();
-            }
-            ui.separator();
-            for (tool, icon, label) in [(Rail::Move, Icon::Move, "Move"), (Rail::Rotate, Icon::Rotate, "Rotate"), (Rail::Scale, Icon::Scale, "Scale"), (Rail::Mirror, Icon::Mirror, "Mirror"), (Rail::Array, Icon::Array, "Array")] {
-                if theme::rail_button(ui, icon, label, self.rail == Some(tool), has).clicked() {
-                    self.rail = if self.rail == Some(tool) { None } else { Some(tool) };
+                divider(ui);
+                for (tool, icon, hint) in [(Rail::Move, Icon::Move, "Move"), (Rail::Rotate, Icon::Rotate, "Rotate"), (Rail::Scale, Icon::Scale, "Scale"), (Rail::Mirror, Icon::Mirror, "Mirror"), (Rail::Array, Icon::Array, "Repeat in a grid")] {
+                    toggle(ui, self, tool, icon, hint, has);
                 }
-            }
-            ui.separator();
-            if theme::rail_button(ui, Icon::Undo, "Undo", false, !self.undo.is_empty()).clicked() {
-                self.undo_step();
-            }
-            if theme::rail_button(ui, Icon::Redo, "Redo", false, !self.redo.is_empty()).clicked() {
-                self.redo_step();
-            }
-            if theme::rail_button(ui, Icon::Fit, "Fit", false, true).clicked() {
-                self.view.fit();
-            }
+                divider(ui);
+                if theme::bar_button(ui, Icon::Undo, "Undo (Ctrl+Z)", false, !self.undo.is_empty()).clicked() {
+                    self.undo_step();
+                }
+                if theme::bar_button(ui, Icon::Redo, "Redo (Ctrl+Y)", false, !self.redo.is_empty()).clicked() {
+                    self.redo_step();
+                }
+                if theme::bar_button(ui, Icon::Fit, "Fit the view", false, true).clicked() {
+                    self.view.fit();
+                }
+            });
         });
         let ctx = ui.ctx().clone();
         let (z, y) = ctx.input(|i| (i.modifiers.command && i.key_pressed(egui::Key::Z), i.modifiers.command && i.key_pressed(egui::Key::Y)));
@@ -207,19 +214,19 @@ impl App {
         }
     }
 
-    /// The panel of the rail tool that is open, beside the rail.
+    /// The panel of the tool that is open, under the tool bar.
     fn rail_panel(&mut self, ui: &mut egui::Ui, view: Rect) {
         let Some(tool) = self.rail else { return };
         if self.previewing {
             return;
         }
-        let area = Rect::from_min_size(view.min + vec2(10.0, 10.0), vec2(250.0, view.height() - 20.0));
+        let area = Rect::from_min_size(view.min + vec2(10.0, 64.0), vec2(250.0, view.height() - 74.0));
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(area));
         let mut close = false;
         egui::Frame::new().fill(theme::panel()).corner_radius(10.0).stroke(Stroke::new(1.0, theme::line())).inner_margin(12.0).shadow(egui::Shadow { offset: [0, 2], blur: 10, spread: 0, color: Color32::from_black_alpha(30) }).show(&mut child, |ui| {
             ui.set_width(226.0);
             ui.horizontal(|ui| {
-                ui.strong(format!("{tool:?}"));
+                ui.strong(tool_name(tool));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.small_button("×").clicked() {
                         close = true;
@@ -463,6 +470,7 @@ impl App {
             self.move_handles(ui);
         }
         self.view_cube(ui, rect);
+        self.tool_bar(ui, rect);
         self.rail_panel(ui, rect);
         if self.previewing {
             self.playback_bar(ui, rect);
@@ -638,7 +646,7 @@ impl App {
         let can = self.model.is_some() && self.slicing.is_none() && self.ops.iter().any(|o| o.enabled);
         let half = (ui.available_width() - 8.0) / 2.0;
         ui.horizontal(|ui| {
-            let auto = ui.add_enabled(self.model.is_some() && !self.previewing, egui::Button::new("Auto plan").min_size(vec2(half, 30.0)));
+            let auto = ui.add_enabled(self.model.is_some() && !self.previewing, egui::Button::new("Suggest operations").min_size(vec2(half, 30.0)));
             if auto.on_hover_text("Plan the operations from the part and this machine's tools").clicked() {
                 self.auto();
             }
@@ -654,7 +662,7 @@ impl App {
         });
         ui.horizontal(|ui| {
             let have = self.sliced.is_some();
-            let label = if self.previewing { "Back to setup" } else { "Preview" };
+            let label = if self.previewing { "Back to editing" } else { "Simulate" };
             if ui.add_enabled(have, egui::Button::new(label).min_size(vec2(half, 30.0))).clicked() {
                 if self.previewing {
                     self.exit_preview();
@@ -990,4 +998,22 @@ fn inside(poly: &[Pos2], q: Pos2) -> bool {
         }
     }
     true
+}
+
+/// A thin upright line between groups of tool bar buttons.
+fn divider(ui: &mut egui::Ui) {
+    let (r, _) = ui.allocate_exact_size(vec2(10.0, 34.0), egui::Sense::hover());
+    ui.painter().vline(r.center().x, r.y_range().shrink(6.0), Stroke::new(1.0, theme::line()));
+}
+
+/// A tool's name, for its panel's title.
+fn tool_name(tool: Rail) -> &'static str {
+    match tool {
+        Rail::Objects => "Parts",
+        Rail::Move => "Move",
+        Rail::Rotate => "Rotate",
+        Rail::Scale => "Scale",
+        Rail::Mirror => "Mirror",
+        Rail::Array => "Repeat in a grid",
+    }
 }

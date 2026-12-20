@@ -1120,7 +1120,6 @@ impl eframe::App for App {
             Tab::Home => self.home(ui),
             Tab::Cam => {
                 Panel::bottom("status").exact_size(24.0).show(ui, |ui| self.status_bar(ui));
-                Panel::left("rail").exact_size(64.0).resizable(false).show(ui, |ui| self.rail_ui(ui));
                 Panel::right("panel").default_size(370.0).min_size(320.0).show(ui, |ui| self.cam_panel(ui));
                 CentralPanel::no_frame().show(ui, |ui| self.viewport(ui));
             }
@@ -1613,7 +1612,7 @@ impl App {
         let mat = library::colour(&self.materials, &self.material);
         if let Some(m) = &self.model {
             if !previewing || d.part {
-                let mut part = SceneMesh::solid(mesh(&m.placed(self.stock.part_at)), Rgb(92, 112, 196));
+                let mut part = SceneMesh::solid(mesh(&m.placed(self.stock.part_at)), Rgb(52, 150, 142));
                 if previewing {
                     part.opacity = 0.35;
                 }
@@ -1644,7 +1643,7 @@ impl App {
                     scene.meshes.push(SceneMesh::solid(mesh(&base), Rgb(120, 140, 110)));
                 }
                 if !lit.is_empty() {
-                    scene.meshes.push(SceneMesh::solid(mesh(&lit), Rgb(60, 170, 240)));
+                    scene.meshes.push(SceneMesh::solid(mesh(&lit), Rgb(90, 220, 210)));
                 }
             }
         }
@@ -1783,7 +1782,7 @@ fn slice_job(part: &[Tri], avoid: &[Tri], setup: &cam::Setup, passes: Vec<Pass>,
     }
     let cut_out_at = (contour && may_go_through && !two_sided).then_some(-sz);
     if !two_sided && !contour && floor > -sz + 0.01 {
-        s.warnings.push("no 2D contour: nothing cuts the part out of the stock. Tick Leave the stock round the part and press Auto plan, or add a 2D contour, to cut it out with tabs".into());
+        s.warnings.push("no 2D contour: nothing cuts the part out of the stock. Tick Leave the stock round the part and press Suggest operations, or add a 2D contour, to cut it out with tabs".into());
     }
     let sides = if two_sided { vec![(part.to_vec(), mid), (cam::flip(part, setup.stock), -sz - mid)] } else { vec![(part.to_vec(), floor)] };
     for (k, (part, floor)) in sides.iter().enumerate() {
