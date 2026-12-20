@@ -173,7 +173,7 @@ pub struct TabOpts {
 }
 
 /// An operation with every number settled, ready to cut.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Pass {
     pub op: OpKind,
     pub tool_name: String,

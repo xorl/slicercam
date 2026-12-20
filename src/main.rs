@@ -11,6 +11,7 @@ mod home;
 mod io;
 mod library;
 mod mcp;
+mod pathcache;
 mod ops_ui;
 mod sender;
 mod settings;
@@ -517,6 +518,80 @@ struct Project {
     xforms: Vec<Xf>,
 }
 
+/// A job being opened on a thread of its own.
+pub(crate) struct Loading {
+    rx: Receiver<Result<Loaded, String>>,
+    name: String,
+    /// Which step it is on, of [`LOAD_STEPS`], and what that is.
+    step: std::sync::Arc<std::sync::Mutex<(u32, String)>>,
+    recover: bool,
+    path: std::path::PathBuf,
+}
+
+const LOAD_STEPS: u32 = 4;
+
+/// A job as read from its file: the part opened (with the file it came from), the vise, and the
+/// toolpaths kept from the last time it was calculated, if nothing has changed since.
+pub(crate) struct Loaded {
+    p: Project,
+    model: Option<(Model, std::path::PathBuf)>,
+    holder: Option<Holder>,
+    kept: Option<Sliced>,
+}
+
+/// Reads what job `p` names, saying in `step` what it is doing. `kit`: the machine's tools, for
+/// telling whether kept toolpaths still fit.
+fn read_job(p: Project, kit: &Machine, step: &std::sync::Mutex<(u32, String)>) -> Result<Loaded, String> {
+    let say = |n: u32, what: String| {
+        if let Ok(mut s) = step.lock() {
+            *s = (n, what);
+        }
+    };
+    let model = match &p.model {
+        Some(path) => {
+            say(2, format!("Opening the part: {}", path.file_name().map_or(String::new(), |f| f.to_string_lossy().into_owned())));
+            let mut m = Model::open(path)?;
+            if let (Some((depth, pockets)), Some(d)) = (p.dxf, &mut m.dxf) {
+                (d.depth, d.pockets) = (depth, pockets);
+                m.base.0 = io::extrude(&d.loops, depth, pockets, 0.1);
+            }
+            m.xforms = p.xforms.clone();
+            m.reapply();
+            Some((m, path.clone()))
+        }
+        None => None,
+    };
+    let holder = match &p.vise {
+        Some((vise, seat)) => {
+            say(3, format!("Opening the vise: {}", vise.file_name().map_or(String::new(), |f| f.to_string_lossy().into_owned())));
+            let mut h = Holder { seat: *seat, ..Holder::open(vise, p.stock.size)? };
+            if p.vise_roles.len() == h.roles.len() {
+                h.roles = p.vise_roles.clone();
+            }
+            Some(h)
+        }
+        None => None,
+    };
+    say(4, "Looking for the toolpaths calculated last time".into());
+    let kept = model.as_ref().and_then(|_| job_key(&p, kit)).and_then(|k| pathcache::load(&k));
+    Ok(Loaded { p, model, holder, kept })
+}
+
+/// Everything toolpaths for job `p` are calculated from, as text: the job's settings, every
+/// number of its cutting steps as the machine's tools settle them, the part and vise files as
+/// they are on disk (size and time), and this build of the app (the planner changes with it).
+/// None when the steps do not settle (then nothing is calculated either).
+fn job_key(p: &Project, kit: &Machine) -> Option<String> {
+    let ops: Vec<Op> = p.ops.iter().filter(|o| o.enabled).cloned().collect();
+    let passes = tools::resolve(kit, &p.material, &ops).ok()?;
+    let stamp = |path: &Path| {
+        std::fs::metadata(path).ok().map(|m| (m.len(), m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_nanos())))
+    };
+    let exe = std::env::current_exe().ok().and_then(|e| stamp(&e));
+    let job = serde_json::to_string(p).ok()?;
+    Some(format!("{job}\n{passes:?}\n{:?}\n{:?}\n{exe:?}", p.model.as_deref().map(stamp), p.vise.as_ref().map(|v| stamp(&v.0))))
+}
+
 fn vises_file() -> std::path::PathBuf {
     tools::dir().with_file_name("vises.json")
 }
@@ -739,6 +814,7 @@ fn top_in(t: &Tri, [x0, y0, x1, y1]: [f64; 4]) -> Option<f64> {
     poly.iter().map(|p| p[2]).reduce(f64::max)
 }
 
+#[derive(Clone)]
 pub struct Sliced {
     /// Toolpaths for the preview, a second side's turned back into the first's frame.
     pub moves: Vec<cam::Move>,
@@ -861,7 +937,13 @@ pub(crate) struct App {
     /// The job changed since it was calculated.
     stale: bool,
     slicing: Option<Receiver<Result<Sliced, String>>>,
+    /// What the toolpaths being calculated were calculated from, to keep them by.
+    slicing_key: Option<String>,
     progress: cam::Tracker,
+    /// A job being opened.
+    loading: Option<Loading>,
+    /// New toolpaths not played yet: the play button says to press it.
+    play_hint: bool,
     show_layers: u32,
     /// Playback: how many moves are drawn, whether they are running, and how fast (mm/s).
     shown: usize,
@@ -980,7 +1062,10 @@ impl Default for App {
             sliced: None,
             stale: false,
             slicing: None,
+            slicing_key: None,
             progress: cam::Tracker::default(),
+            loading: None,
+            play_hint: false,
             show_layers: 0,
             shown: usize::MAX,
             playing: false,
@@ -1082,8 +1167,16 @@ impl eframe::App for App {
                     for w in s.warnings.clone() {
                         self.say(Level::Warning, w);
                     }
-                    (self.show_layers, self.sliced, self.slicing, self.dirty, self.next_program, self.stale) = (s.layers, Some(s), None, true, 0, false);
-                    (self.shown, self.playing, self.previewing, self.sim, self.editing) = (0, true, true, None, None);
+                    // kept for the next time the job is opened, unless it changes first
+                    if let Some(key) = self.slicing_key.take() {
+                        let s = s.clone();
+                        std::thread::spawn(move || {
+                            if let Err(e) = pathcache::save(&key, &s) {
+                                eprintln!("could not keep the toolpaths: {e}");
+                            }
+                        });
+                    }
+                    self.show_toolpaths(s);
                 }
                 Ok(Err(e)) => (self.error, self.slicing) = (Some(e), None),
                 Err(std::sync::mpsc::TryRecvError::Empty) => {
@@ -1106,6 +1199,7 @@ impl eframe::App for App {
                 Err(_) => (self.error, self.slicing) = (Some("calculating failed".into()), None),
             }
         }
+        self.poll_loading(ui.ctx());
         if self.playing
             && let Some(s) = &self.sliced
         {
@@ -1476,16 +1570,7 @@ impl App {
     /// Opens the auto-saved job that never got a file of its own. It stays without one: saving
     /// asks where.
     pub(crate) fn recover(&mut self) {
-        let path = recovery_file();
-        match self.load_project(&path) {
-            Ok(()) => {
-                self.project_path = None;
-                self.autosaved = serde_json::to_vec_pretty(&self.project()).ok();
-                self.tab = Tab::Cam;
-                self.note = Some("recovered the job that was not saved: save it to keep it".into());
-            }
-            Err(e) => self.error = Some(e),
-        }
+        self.start_loading(&recovery_file(), true);
     }
 
     /// Save to the job's own file, or ask where.
@@ -1512,53 +1597,104 @@ impl App {
     }
 
     fn open_project(&mut self, path: &Path) {
-        match self.load_project(path) {
-            Ok(()) => {
-                self.project_path = Some(path.into());
-                self.remember(path);
-                self.tab = Tab::Cam;
-                // as opened: auto-save writes it back only once something changes
-                self.autosaved = serde_json::to_vec_pretty(&self.project()).ok();
+        self.start_loading(path, false);
+    }
+
+    /// Open a job: its file here, then the part, the vise and the toolpaths kept from last time
+    /// on a thread of their own, with a window saying how far it has got (a big STEP file takes
+    /// a while). `recover`: the auto-saved job that never got a file, which stays without one.
+    fn start_loading(&mut self, path: &Path, recover: bool) {
+        let p = match std::fs::read(path).map_err(|e| format!("Could not open {}: {e}", path.display())).and_then(|b| serde_json::from_slice::<Project>(&b).map_err(|e| format!("{} is not a SlicerCam job: {e}", path.display()))) {
+            Ok(p) => p,
+            Err(e) => return self.error = Some(e),
+        };
+        let machine = self.machines.iter().find(|m| m.name == p.machine).unwrap_or(self.machine()).clone();
+        let kit = tools::with_library(&machine, &self.library);
+        let step = std::sync::Arc::new(std::sync::Mutex::new((1u32, "Reading the job".to_string())));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let st = step.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(read_job(p, &kit, &st));
+        });
+        let name = path.file_stem().map_or("the job".into(), |s| s.to_string_lossy().into_owned());
+        self.loading = Some(Loading { rx, name: if recover { "the recovered job".into() } else { name }, step, recover, path: path.into() });
+    }
+
+    /// The loading window, and the job once it is read.
+    fn poll_loading(&mut self, ctx: &egui::Context) {
+        let Some(l) = &self.loading else { return };
+        match l.rx.try_recv() {
+            Ok(Ok(job)) => {
+                let Some(l) = self.loading.take() else { return };
+                self.finish_loading(l, job);
             }
-            Err(e) => self.error = Some(e),
+            Ok(Err(e)) => (self.error, self.loading) = (Some(e), None),
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                let (n, what) = l.step.lock().map(|s| s.clone()).unwrap_or_default();
+                let name = l.name.clone();
+                let mut cancel = false;
+                egui::Modal::new(egui::Id::unique("loading job")).show(ctx, |ui| {
+                    ui.set_width(420.0);
+                    ui.heading(format!("Opening {name}"));
+                    ui.add(egui::ProgressBar::new(n as f32 / LOAD_STEPS as f32).text(format!("step {n} of {LOAD_STEPS}")).animate(true));
+                    ui.label(what);
+                    if ui.button("Cancel").clicked() {
+                        cancel = true;
+                    }
+                });
+                if cancel {
+                    // the thread finishes on its own; what it reads is dropped
+                    (self.loading, self.note) = (None, Some("opening the job cancelled".into()));
+                }
+                ctx.request_repaint_after(std::time::Duration::from_millis(100));
+            }
+            Err(_) => (self.error, self.loading) = (Some("opening the job failed".into()), None),
         }
     }
 
-    /// Opens the model, then puts back every setting the project saved over what the model set.
-    fn load_project(&mut self, path: &Path) -> Result<(), String> {
-        let bytes = std::fs::read(path).map_err(|e| format!("Could not open {}: {e}", path.display()))?;
-        let p: Project = serde_json::from_slice(&bytes).map_err(|e| format!("{} is not a SlicerCam job: {e}", path.display()))?;
-        if let Some(model) = &p.model {
-            self.open_part(model);
-            self.error.take().map_or(Ok(()), Err)?;
-        }
-        if let Some(m) = &mut self.model {
-            if let (Some((depth, pockets)), Some(d)) = (p.dxf, &mut m.dxf) {
-                (d.depth, d.pockets) = (depth, pockets);
-                m.base.0 = io::extrude(&d.loops, depth, pockets, 0.1);
-            }
-            m.xforms = p.xforms;
-            m.reapply();
+    /// Puts the job just read in place: the part, then every setting the job saved over what the
+    /// part set, and its toolpaths if they were kept.
+    fn finish_loading(&mut self, l: Loading, job: Loaded) {
+        let Loaded { p, model, holder, kept } = job;
+        if let Some((m, path)) = model {
+            self.adopt_part(m, &path);
         }
         self.stock = p.stock;
-        self.holder = match p.vise {
-            Some((vise, seat)) => {
-                let mut h = Holder { seat, ..Holder::open(&vise, self.stock.size)? };
-                if p.vise_roles.len() == h.roles.len() {
-                    h.roles = p.vise_roles;
-                }
-                Some(h)
-            }
-            None => None,
-        };
+        self.holder = holder;
         match self.machines.iter().position(|m| m.name == p.machine) {
             Some(i) => self.current = i,
             None => self.note = Some(format!("the job was set up for machine {}, which is not here: using {}", p.machine, self.machine().name)),
         }
         (self.material, self.ops, self.tabs, self.tab_opts, self.two_sided) = (p.material, p.ops, p.tabs, p.tab_opts, p.two_sided);
-        (self.sliced, self.dirty, self.fit, self.previewing, self.editing) = (None, true, true, false, None);
+        (self.sliced, self.dirty, self.fit, self.previewing, self.editing, self.stale) = (None, true, true, false, None, false);
         (self.undo, self.redo, self.last) = (Vec::new(), Vec::new(), None);
-        Ok(())
+        self.tab = Tab::Cam;
+        if l.recover {
+            self.project_path = None;
+            self.note = Some("recovered the job that was not saved: save it to keep it".into());
+        } else {
+            self.project_path = Some(l.path.clone());
+            self.remember(&l.path);
+        }
+        // as opened: auto-save writes it back only once something changes
+        self.autosaved = serde_json::to_vec_pretty(&self.project()).ok();
+        if let Some(s) = kept {
+            self.say(Level::Info, format!("toolpaths as calculated last time: {} tool runs (nothing in the job has changed since)", s.split.len()));
+            self.show_toolpaths(s);
+        }
+    }
+
+    /// New toolpaths into the preview, stopped at the start with the play button saying to
+    /// press it.
+    fn show_toolpaths(&mut self, s: Sliced) {
+        (self.show_layers, self.sliced, self.slicing, self.dirty, self.next_program, self.stale) = (s.layers, Some(s), None, true, 0, false);
+        (self.shown, self.playing, self.previewing, self.sim, self.editing, self.play_hint) = (0, false, true, None, None, true);
+    }
+
+    /// What toolpaths for the job as it stands are calculated from: kept toolpaths are used again
+    /// only when this is the same.
+    fn job_key_now(&self) -> Option<String> {
+        job_key(&self.project(), &self.kit())
     }
 
     /// A fresh job: everything about the part, the stock and the operations cleared.
@@ -1578,23 +1714,26 @@ impl App {
 
     fn open_part(&mut self, path: &Path) {
         match Model::open(path) {
-            Ok(m) => {
-                let size = m.size();
-                // a setup file places the part in its own stock; otherwise it goes in the middle
-                // of stock 5 mm bigger a side, and stays centred until moved by hand
-                let from_file = m.stock_from_file();
-                self.stock.centred = from_file.is_none();
-                (self.stock.size, self.stock.part_at) = from_file.unwrap_or(([size[0] + 10.0, size[1] + 10.0, size[2]], [5.0, 5.0, 0.0]));
-                if let Some(s) = &m.setup {
-                    self.stock.jaws.clear(); // the file's own vise holds it
-                    self.holder = Some(Holder { name: format!("{} (from the file)", m.name), path: path.into(), ..s.holder.clone() });
-                }
-                self.model = Some(m);
-                self.model_path = Some(path.into());
-                (self.sliced, self.error, self.dirty, self.fit, self.previewing) = (None, None, true, true, false);
-            }
+            Ok(m) => self.adopt_part(m, path),
             Err(e) => self.error = Some(e),
         }
+    }
+
+    /// A part just opened becomes the job's: in stock round it, or the file's own.
+    fn adopt_part(&mut self, m: Model, path: &Path) {
+        let size = m.size();
+        // a setup file places the part in its own stock; otherwise it goes in the middle
+        // of stock 5 mm bigger a side, and stays centred until moved by hand
+        let from_file = m.stock_from_file();
+        self.stock.centred = from_file.is_none();
+        (self.stock.size, self.stock.part_at) = from_file.unwrap_or(([size[0] + 10.0, size[1] + 10.0, size[2]], [5.0, 5.0, 0.0]));
+        if let Some(s) = &m.setup {
+            self.stock.jaws.clear(); // the file's own vise holds it
+            self.holder = Some(Holder { name: format!("{} (from the file)", m.name), path: path.into(), ..s.holder.clone() });
+        }
+        self.model = Some(m);
+        self.model_path = Some(path.into());
+        (self.sliced, self.error, self.dirty, self.fit, self.previewing) = (None, None, true, true, false);
     }
 
     /// What the cutter must stay out of: the jaws and the vise.
@@ -1635,6 +1774,7 @@ impl App {
             let _ = tx.send(slice_job(&part, &avoid, &setup, passes, &name, tabs, two));
         });
         self.slicing = Some(rx);
+        self.slicing_key = self.job_key_now();
         self.error = None;
     }
 
@@ -1974,6 +2114,36 @@ mod tests {
         let s: Stock = serde_json::from_str(old).unwrap();
         assert!(!s.centred && s.keep_outside, "old jobs leave the stock round the part, as new ones do");
         assert_eq!(s.vise_gap, 3.0, "old jobs keep clear of the vise too");
+    }
+
+    /// Kept toolpaths are found again only for the job as it was: a changed cutting step, a
+    /// changed tool, or a changed part file all give another key; steps that do not settle, none.
+    #[test]
+    fn toolpaths_are_kept_for_the_job_as_it_was() {
+        use tools::{Cutting, Tool};
+        let dir = std::env::temp_dir().join(format!("slicercam-key-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let part = dir.join("part.stl");
+        std::fs::write(&part, "solid a").unwrap();
+        let row = Cutting { material: "oak".into(), op: Some(OpKind::Rough), feed: 1500.0, plunge: Some(300.0), rpm: 18000.0, step_down: Some(2.0), stepover: Some(2.5), ..Default::default() };
+        let mut kit = Machine::new("router");
+        kit.tools = vec![Tool { name: "6mm".into(), kind: cam::ToolKind::Flat, diameter: 6.0, center_cutting: Some(true), cutting: vec![row], ..Default::default() }];
+        let job = || Project { model: Some(part.clone()), dxf: None, stock: serde_json::from_str(r#"{"size":[50.0,50.0,10.0],"part_at":[5.0,5.0,0.0],"jaws":[],"grip":5.0,"jaw_thickness":15.0,"jaw_overhang":20.0,"safe_z":5.0,"res":0.2}"#).unwrap(), vise: None, vise_roles: Vec::new(), machine: "router".into(), material: "oak".into(), ops: vec![Op::new(OpKind::Rough, "6mm")], tabs: false, tab_opts: cam::TabOpts::default(), two_sided: false, xforms: Vec::new() };
+        let key = job_key(&job(), &kit).expect("no key");
+        assert_eq!(job_key(&job(), &kit).as_ref(), Some(&key), "the same job, another key");
+        let mut deeper = job();
+        deeper.ops[0].step_down = Some(1.0);
+        assert_ne!(job_key(&deeper, &kit).as_ref(), Some(&key), "a changed step kept the key");
+        let mut faster = kit.clone();
+        faster.tools[0].cutting[0].feed = 2000.0;
+        assert_ne!(job_key(&job(), &faster).as_ref(), Some(&key), "a changed tool kept the key");
+        let mut no_tool = job();
+        no_tool.ops[0].tool = "missing".into();
+        assert!(job_key(&no_tool, &kit).is_none());
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(&part, "solid a, edited").unwrap();
+        assert_ne!(job_key(&job(), &kit).as_ref(), Some(&key), "a changed part file kept the key");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A whole write lands the bytes and leaves no temporary file behind.
