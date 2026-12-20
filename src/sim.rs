@@ -547,6 +547,9 @@ mod tests {
             stepover: 1.0,
             leave: 0.0,
             shallow_only: false,
+            rings: false,
+            rows: crate::cam::Rows::Auto,
+            one_way: false,
             feed: 100.0,
             plunge: 100.0,
             rpm: 1000.0,
@@ -578,7 +581,7 @@ mod tests {
 
     #[test]
     fn flags_a_rapid_through_stock_between_its_ends() {
-        let mv = |rapid, p| Move { rapid, p, layer: 0, pass: 0 };
+        let mv = |rapid, p| Move { rapid, p, layer: 0, pass: 0, feed: 1.0 };
         // cut two pockets 3 deep, then rapid from one to the other at Z -2, through the wall
         let moves = [
             mv(true, [10.0, 25.0, 5.0]),
@@ -598,7 +601,7 @@ mod tests {
     /// back to the start puts the stock back.
     #[test]
     fn cuts_a_slot() {
-        let mv = |rapid, p| Move { rapid, p, layer: 0, pass: 0 };
+        let mv = |rapid, p| Move { rapid, p, layer: 0, pass: 0, feed: 1.0 };
         let moves = [mv(true, [10.0, 25.0, 5.0]), mv(false, [10.0, 25.0, -2.0]), mv(false, [40.0, 25.0, -2.0])];
         let mut s = Sim::new([50.0, 50.0, 10.0]);
         s.advance(&moves, &[pass(ToolKind::Flat, 6.0)], None, 3);
@@ -619,7 +622,7 @@ mod tests {
     /// below and leaves its top alone; where the two sides' cuts meet the stock is open.
     #[test]
     fn second_side_cuts_from_below() {
-        let mv = |rapid, p| Move { rapid, p, layer: 0, pass: 0 };
+        let mv = |rapid, p| Move { rapid, p, layer: 0, pass: 0, feed: 1.0 };
         // side A: a slot 4 deep along X at Y 25; side B: a slot reaching 7 up from the bottom
         // (Z -3 in side A's frame) along Y at X 10, crossing it at (10, 25)
         let moves = [mv(true, [5.0, 25.0, 5.0]), mv(false, [5.0, 25.0, -4.0]), mv(false, [40.0, 25.0, -4.0]), mv(true, [10.0, 5.0, -15.0]), mv(false, [10.0, 5.0, -3.0]), mv(false, [10.0, 45.0, -3.0]), mv(true, [10.0, 45.0, -15.0])];

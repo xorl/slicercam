@@ -341,12 +341,19 @@ pub enum Changes {
     Split,
 }
 
-/// G-code in the dialect GRBL 1.1 and FluidNC share: G0/G1, millimetres, absolute.
+/// How far an arc written for a run of short moves may stray from them, mm.
+const ARC_TOL: f64 = 0.01;
+
+/// G-code in the dialect GRBL 1.1 and FluidNC share: G0/G1/G2/G3, millimetres, absolute.
+/// Runs of short cutting moves that lie on a circle (or a helix) are written as one arc.
 /// Returns one program per tool (Split) or a single one (M6), each with its tool's name.
 pub fn post(moves: &[Move], passes: &[Pass], safe_z: f64, name: &str, changes: Changes) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = Vec::new();
     let (mut last, mut mode, mut feed, mut pass) = ([f64::NAN; 3], "", 0.0, usize::MAX);
-    for m in moves {
+    let mut i = 0;
+    while i < moves.len() {
+        let m = &moves[i];
+        i += 1;
         if m.pass != pass {
             let p = &passes[m.pass];
             let new_tool = pass == usize::MAX || passes[pass].tool_no != p.tool_no;
@@ -382,6 +389,28 @@ pub fn post(moves: &[Move], passes: &[Pass], safe_z: f64, name: &str, changes: C
             }
         }
         let Some((_, g)) = out.last_mut() else { continue };
+        if !m.rapid
+            && !last[0].is_nan()
+            && let Some((n, centre, cw)) = arc(last, &moves[i - 1..])
+        {
+            let end = moves[i - 2 + n].p;
+            let code = if cw { "G2" } else { "G3" };
+            let mut line = format!("{code}X{:.3}Y{:.3}", end[0], end[1]);
+            if (end[2] - last[2]).abs() >= 0.0005 {
+                let _ = write!(line, "Z{:.3}", end[2]);
+            }
+            let _ = write!(line, "I{:.4}J{:.4}", centre[0] - last[0], centre[1] - last[1]);
+            let f = passes[pass].feed * m.feed;
+            if f != feed {
+                let _ = write!(line, "F{f:.0}");
+                feed = f;
+            }
+            let _ = writeln!(g, "{line}");
+            mode = code;
+            last = end;
+            i += n - 1;
+            continue;
+        }
         let code = if m.rapid { "G0" } else { "G1" };
         let mut axes = String::new();
         for (k, axis) in ["X", "Y", "Z"].iter().enumerate() {
@@ -397,7 +426,7 @@ pub fn post(moves: &[Move], passes: &[Pass], safe_z: f64, name: &str, changes: C
         line += &axes;
         if !m.rapid {
             let plunging = m.p[2] < last[2] - 1e-6 && (m.p[0] - last[0]).abs() < 1e-6 && (m.p[1] - last[1]).abs() < 1e-6;
-            let f = if plunging { passes[pass].plunge } else { passes[pass].feed };
+            let f = if plunging { passes[pass].plunge } else { passes[pass].feed * m.feed };
             if f != feed {
                 let _ = write!(line, "F{f:.0}");
                 feed = f;
@@ -412,6 +441,68 @@ pub fn post(moves: &[Move], passes: &[Pass], safe_z: f64, name: &str, changes: C
         let _ = writeln!(g, "M30");
     }
     out
+}
+
+/// The longest run from the start of `ms` (cutting moves of one pass at one feed, three or more)
+/// that, from `start`, lies on one circle in XY within [`ARC_TOL`], chords included, turning one
+/// way, less than all the way round, with Z changing evenly round it (flat, or a helix). The
+/// number of moves, the circle's centre, and whether it runs clockwise.
+fn arc(start: [f64; 3], ms: &[Move]) -> Option<(usize, [f64; 2], bool)> {
+    let ok = |k: usize| -> Option<([f64; 2], bool)> {
+        let (m0, mk) = (&ms[0], &ms[k - 1]);
+        if ms[..k].iter().any(|m| m.rapid || m.pass != m0.pass || m.feed != m0.feed) {
+            return None;
+        }
+        let (a, b, c) = (start, ms[k / 2 - 1 + k % 2].p, mk.p);
+        // the circle through the first, middle and last points
+        let d = 2.0 * (a[0] * (b[1] - c[1]) + b[0] * (c[1] - a[1]) + c[0] * (a[1] - b[1]));
+        if d.abs() < 1e-9 {
+            return None;
+        }
+        let sq = |p: [f64; 3]| p[0] * p[0] + p[1] * p[1];
+        let centre = [(sq(a) * (b[1] - c[1]) + sq(b) * (c[1] - a[1]) + sq(c) * (a[1] - b[1])) / d, (sq(a) * (c[0] - b[0]) + sq(b) * (a[0] - c[0]) + sq(c) * (b[0] - a[0])) / d];
+        let off = |p: [f64; 3]| [p[0] - centre[0], p[1] - centre[1]];
+        let r = off(a)[0].hypot(off(a)[1]);
+        if !(0.2..=500.0).contains(&r) {
+            return None;
+        }
+        let pts: Vec<[f64; 3]> = std::iter::once(start).chain(ms[..k].iter().map(|m| m.p)).collect();
+        let (mut sweep, mut sign, mut turned) = (0.0, 0.0, Vec::with_capacity(pts.len()));
+        turned.push(0.0);
+        for w in pts.windows(2) {
+            let (u, v) = (off(w[0]), off(w[1]));
+            let mid = [(w[0][0] + w[1][0]) / 2.0, (w[0][1] + w[1][1]) / 2.0, 0.0];
+            for q in [w[1], mid] {
+                let o = off(q);
+                if (o[0].hypot(o[1]) - r).abs() > ARC_TOL {
+                    return None;
+                }
+            }
+            let step = (u[0] * v[1] - u[1] * v[0]).atan2(u[0] * v[0] + u[1] * v[1]);
+            if step.abs() < 1e-9 || step.abs() > 1.0 || (sign != 0.0 && step.signum() != sign) {
+                return None;
+            }
+            sign = step.signum();
+            sweep += step.abs();
+            turned.push(sweep);
+        }
+        if sweep > 350f64.to_radians() {
+            return None;
+        }
+        let rise = mk.p[2] - start[2];
+        if pts.iter().zip(&turned).any(|(p, t)| (start[2] + rise * t / sweep - p[2]).abs() > ARC_TOL) {
+            return None;
+        }
+        Some((centre, sign < 0.0))
+    };
+    let mut best = None;
+    for k in 3..=ms.len().min(400) {
+        match ok(k) {
+            Some((c, cw)) => best = Some((k, c, cw)),
+            None => break,
+        }
+    }
+    best
 }
 
 #[cfg(test)]
@@ -434,9 +525,9 @@ mod tests {
         bin.extend([0u8; 2]);
         assert_eq!(load_stl(&bin).unwrap(), tris);
 
-        let p = |no, name: &str, feed| Pass { op: OpKind::Rough, tool_name: name.into(), tool_no: no, tool: ToolKind::Flat, d: 6.0, angle: None, tip_d: 0.0, center_cutting: true, ramp_angle: None, shallow_only: false, flute_len: None, step_down: 1.0, stepover: 2.0, leave: 0.0, feed, plunge: 300.0, rpm: 10000.0 };
+        let p = |no, name: &str, feed| Pass { op: OpKind::Rough, tool_name: name.into(), tool_no: no, tool: ToolKind::Flat, d: 6.0, angle: None, tip_d: 0.0, center_cutting: true, ramp_angle: None, shallow_only: false, rings: false, rows: crate::cam::Rows::Auto, one_way: false, flute_len: None, step_down: 1.0, stepover: 2.0, leave: 0.0, feed, plunge: 300.0, rpm: 10000.0 };
         let passes = [p(1, "a", 1000.0), p(2, "b", 500.0)];
-        let mv = |rapid, p, pass| Move { rapid, p, layer: 0, pass };
+        let mv = |rapid, p, pass| Move { rapid, p, layer: 0, pass, feed: 1.0 };
         let moves = [mv(true, [1.0, 2.0, 5.0], 0), mv(false, [1.0, 2.0, -1.0], 0), mv(false, [4.0, 2.0, -1.0], 0), mv(false, [4.0, 2.0, -1.0], 0), mv(true, [0.0, 0.0, 5.0], 1), mv(false, [9.0, 0.0, 5.0], 1)];
         let split = post(&moves, &passes, 5.0, "t", Changes::Split);
         assert_eq!(split.len(), 2);
@@ -448,6 +539,45 @@ mod tests {
         let g = &one[0].1;
         assert!(g.find("T1 M6").unwrap() < g.find("T2 M6").unwrap());
         assert_eq!(g.matches("M30").count(), 1);
+    }
+
+    /// Short moves round a circle come out as one arc, flat or as a helix, ending where the moves
+    /// end; a straight run and a rapid stay as they are.
+    #[test]
+    fn circles_become_arcs() {
+        let p = Pass { op: OpKind::Bore, tool_name: "t".into(), tool_no: 1, tool: ToolKind::Flat, d: 3.0, angle: None, tip_d: 0.0, center_cutting: true, ramp_angle: None, shallow_only: false, rings: false, rows: crate::cam::Rows::Auto, one_way: false, flute_len: None, step_down: 1.0, stepover: 1.0, leave: 0.0, feed: 500.0, plunge: 100.0, rpm: 10000.0 };
+        let mv = |rapid, p: [f64; 3]| Move { rapid, p, layer: 0, pass: 0, feed: 1.0 };
+        let mut moves = vec![mv(true, [15.0, 10.0, 1.0]), mv(false, [15.0, 10.0, -1.0])];
+        // a helix down half a mm a turn for one turn, a flat turn, then a straight line
+        for i in 1..=72 {
+            let t = i as f64 / 72.0 * std::f64::consts::TAU;
+            moves.push(mv(false, [10.0 + 5.0 * t.cos(), 10.0 + 5.0 * t.sin(), -1.0 - 0.5 * i as f64 / 72.0]));
+        }
+        for i in 1..=72 {
+            let t = i as f64 / 72.0 * std::f64::consts::TAU;
+            moves.push(mv(false, [10.0 + 5.0 * t.cos(), 10.0 + 5.0 * t.sin(), -1.5]));
+        }
+        moves.push(mv(false, [25.0, 10.0, -1.5]));
+        let g = &post(&moves, &[p], 5.0, "t", Changes::M6)[0].1;
+        let arcs: Vec<&str> = g.lines().filter(|l| l.starts_with("G3X") || l.starts_with("G2X")).collect();
+        assert!((2..=6).contains(&arcs.len()), "{} arcs:\n{g}", arcs.len());
+        assert!(arcs.iter().all(|l| l.starts_with("G3")), "counter-clockwise moves written clockwise:\n{g}");
+        assert!(arcs.iter().any(|l| l.contains('Z')), "the helix lost its Z:\n{g}");
+        assert!(g.lines().filter(|l| l.starts_with('G') || l.starts_with('X')).count() < 20, "{g}");
+        assert!(g.contains("X25.000"), "the straight run is gone:\n{g}");
+        // the last arc ends where the circle does
+        let end = arcs.iter().rev().find(|l| !l.contains('Z')).unwrap();
+        assert!(end.contains("X15.000Y10.000"), "{end}");
+    }
+
+    /// A slowed move carries its share of the feed.
+    #[test]
+    fn slowed_moves_carry_their_feed() {
+        let p = Pass { op: OpKind::Rough, tool_name: "t".into(), tool_no: 1, tool: ToolKind::Flat, d: 3.0, angle: None, tip_d: 0.0, center_cutting: true, ramp_angle: None, shallow_only: false, rings: true, rows: crate::cam::Rows::Auto, one_way: false, flute_len: None, step_down: 1.0, stepover: 1.0, leave: 0.0, feed: 1000.0, plunge: 100.0, rpm: 10000.0 };
+        let mv = |p: [f64; 3], feed| Move { rapid: false, p, layer: 0, pass: 0, feed };
+        let moves = [Move { rapid: true, ..mv([0.0, 0.0, 1.0], 1.0) }, mv([0.0, 0.0, -1.0], 1.0), mv([10.0, 0.0, -1.0], 0.6), mv([20.0, 0.0, -1.0], 1.0)];
+        let g = &post(&moves, &[p], 5.0, "t", Changes::M6)[0].1;
+        assert!(g.contains("X10.000F600") && g.contains("X20.000F1000"), "{g}");
     }
 
     #[test]

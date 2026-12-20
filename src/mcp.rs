@@ -92,6 +92,10 @@ fn catalog() -> Value {
             "ops": {"type": "array", "description": "Leave out to plan them from the part: face, bulk rough with the biggest flat, rest rough with smaller flats, waterline the walls, then a ball or flat finish, from the machine's tools with complete data for the material.", "items": {"type": "object", "required": ["kind", "tool"], "properties": {
                 "kind": {"type": "string", "enum": ["face", "rough", "waterline", "finish", "drill", "bore", "chamfer", "contour"], "description": "drill: holes of the drill's size; bore: helical, holes bigger than the end mill; chamfer: countersinks of the V tool's angle; contour: cut out round the outline over the tabs."},
                 "shallow_only": {"type": "boolean", "description": "Finish: skip walls steeper than 45° (left to a waterline)."},
+                "rings": {"type": "boolean", "description": "Rough: rings at whole stepovers from the walls, cut from the outside in so each takes one stepover (default true); false for rows across the stock."},
+                "rows": {"type": "string", "enum": ["auto", "x", "y", "cross"], "description": "Finish: which way the rows run. auto (default): along the part's longer side; cross: along X, then along Y."},
+                "one_way": {"type": "boolean", "description": "Finish: cut every row the same way instead of back and forth."},
+                "scallop": {"type": "number", "description": "Finish with a ball: ridge height left between rows, mm; sets the stepover."},
                 "tool": {"type": "string"},
                 "step_down": {"type": "number"}, "stepover": {"type": "number"}, "feed": {"type": "number"}, "plunge": {"type": "number"}, "rpm": {"type": "number"},
                 "leave": {"type": "number", "description": "Roughing: mm left for a finish."},

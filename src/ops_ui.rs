@@ -1,6 +1,6 @@
 //! Operations: the list in the right panel, the path-type picker and the operation editor.
 
-use crate::cam::{Op, OpKind, TabStyle, ToolKind};
+use crate::cam::{Op, OpKind, Rows, TabStyle, ToolKind};
 use crate::theme::{self, Icon};
 use crate::{App, num, op_label, opt, tools};
 use egui::{Color32, Rect, Stroke, vec2};
@@ -394,10 +394,39 @@ impl App {
             OpKind::Rough => {
                 theme::section(ui, "Allowance");
                 num(ui, "Leave on the part for finishing", &mut op.leave, 0.0..=10.0, " mm");
+                theme::section(ui, "Pattern");
+                ui.radio_value(&mut op.rings, true, "Rings round the walls").on_hover_text("Works in from outside a stepover at a time, so the tool is never buried full width; climb milling");
+                ui.radio_value(&mut op.rings, false, "Rows across the stock");
             }
             OpKind::Finish => {
                 theme::section(ui, "Strategy");
                 ui.checkbox(&mut op.shallow_only, "Shallow areas only").on_hover_text("Leaves walls steeper than 45° to a wall-contour operation");
+                ui.horizontal(|ui| {
+                    ui.label("Rows run");
+                    let name = |r: Rows| match r {
+                        Rows::Auto => "along the longer side",
+                        Rows::X => "along X",
+                        Rows::Y => "along Y",
+                        Rows::Cross => "along X, then Y",
+                    };
+                    egui::ComboBox::from_id_salt("rows").selected_text(name(op.rows)).show_ui(ui, |ui| {
+                        for r in [Rows::Auto, Rows::X, Rows::Y, Rows::Cross] {
+                            ui.selectable_value(&mut op.rows, r, name(r));
+                        }
+                    });
+                });
+                ui.checkbox(&mut op.one_way, "Cut every row the same way").on_hover_text("An even finish, at the cost of a lift between rows");
+                if tool.as_ref().is_some_and(|t| t.kind == ToolKind::Ball) {
+                    opt(ui, "Ridge height between rows", &mut op.scallop, None, " mm");
+                    if op.scallop == Some(0.0) {
+                        op.scallop = Some(0.01);
+                    }
+                    if let (Some(h), Some(t)) = (op.scallop, &tool) {
+                        if h > 0.0 && h < t.diameter / 2.0 {
+                            ui.weak(format!("    sets the stepover to {:.2} mm", 2.0 * (h * (t.diameter - h)).sqrt()));
+                        }
+                    }
+                }
             }
             OpKind::Drill | OpKind::Bore => {
                 theme::section(ui, "Holes");
