@@ -44,6 +44,34 @@ fn fits(k: OpKind, t: ToolKind) -> bool {
 const KINDS: [OpKind; 8] = [OpKind::Face, OpKind::Rough, OpKind::Waterline, OpKind::Finish, OpKind::Contour, OpKind::Drill, OpKind::Bore, OpKind::Chamfer];
 
 impl App {
+    /// Tabs or a skin, or nothing: what keeps the part in the stock once the cut round it goes
+    /// through. Shared by the cutout operation and the "leave the outside" stock setting.
+    pub(crate) fn holding_ui(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut self.tabs, false, "Nothing");
+            if ui.selectable_label(self.tabs && self.tab_opts.style == TabStyle::Tabs, "Tabs").clicked() {
+                (self.tabs, self.tab_opts.style) = (true, TabStyle::Tabs);
+            }
+            if ui.selectable_label(self.tabs && self.tab_opts.style == TabStyle::Skin, "Skin").clicked() {
+                (self.tabs, self.tab_opts.style) = (true, TabStyle::Skin);
+            }
+        });
+        if self.tabs {
+            let o = &mut self.tab_opts;
+            if o.style == TabStyle::Tabs {
+                ui.small("Small bridges at the bottom of the outline keep the part in the stock. Sizes left unticked are worked out from the part.");
+                let mut per = o.per_side.map(|n| n as f64);
+                opt(ui, "Tabs per side", &mut per, None, "");
+                o.per_side = per.map(|n| n.round().max(1.0) as usize);
+                opt(ui, "Tab width", &mut o.width, None, " mm");
+                opt(ui, "Tab height", &mut o.height, None, " mm");
+            } else {
+                ui.small("A thin layer is left over the whole stock bottom; cut or sand it off after.");
+                opt(ui, "Skin thickness (0.3 if unticked)", &mut o.height, None, " mm");
+            }
+        }
+    }
+
     pub(crate) fn operations_ui(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             theme::draw(ui.painter(), Rect::from_min_size(ui.cursor().min + vec2(0.0, 2.0), vec2(18.0, 18.0)), Icon::Pocket, theme::accent());
@@ -325,29 +353,7 @@ impl App {
             }
             OpKind::Contour => {
                 theme::section(ui, "Holding the part");
-                ui.horizontal(|ui| {
-                    ui.selectable_value(&mut self.tabs, false, "Nothing");
-                    if ui.selectable_label(self.tabs && self.tab_opts.style == TabStyle::Tabs, "Tabs").clicked() {
-                        (self.tabs, self.tab_opts.style) = (true, TabStyle::Tabs);
-                    }
-                    if ui.selectable_label(self.tabs && self.tab_opts.style == TabStyle::Skin, "Skin").clicked() {
-                        (self.tabs, self.tab_opts.style) = (true, TabStyle::Skin);
-                    }
-                });
-                if self.tabs {
-                    let o = &mut self.tab_opts;
-                    if o.style == TabStyle::Tabs {
-                        ui.small("Small bridges at the bottom of the outline keep the part in the stock. Sizes left unticked are worked out from the part.");
-                        let mut per = o.per_side.map(|n| n as f64);
-                        opt(ui, "Tabs per side", &mut per, None, "");
-                        o.per_side = per.map(|n| n.round().max(1.0) as usize);
-                        opt(ui, "Tab width", &mut o.width, None, " mm");
-                        opt(ui, "Tab height", &mut o.height, None, " mm");
-                    } else {
-                        ui.small("A thin layer is left over the whole stock bottom; cut or sand it off after.");
-                        opt(ui, "Skin thickness (0.3 if unticked)", &mut o.height, None, " mm");
-                    }
-                }
+                self.holding_ui(ui);
             }
             _ => {}
         }

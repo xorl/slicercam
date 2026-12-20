@@ -234,7 +234,7 @@ fn slice(a: &Value) -> Result<String, String> {
         (false, None) => return Err("give grip (mm the jaws hold up from the stock bottom) with jaws".into()),
     };
     let f = |k: &str, d: f64| a.get(k).and_then(Value::as_f64).unwrap_or(d);
-    let stock = crate::Stock { size: stock_size, part_at, jaws, grip, jaw_thickness: 15.0, jaw_overhang: 20.0, safe_z: f("safe_z", 5.0), res: f("res", 0.2) };
+    let stock = crate::Stock { size: stock_size, part_at, jaws, grip, jaw_thickness: 15.0, jaw_overhang: 20.0, safe_z: f("safe_z", 5.0), res: f("res", 0.2), centred: false, keep_outside: false, vise_gap: 3.0 };
     let (part, setup) = model.job(&stock);
     let mut avoid = stock.jaw_tris();
     if let Some(s) = &model.setup {
