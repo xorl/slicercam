@@ -295,11 +295,13 @@ pub struct ExportState {
     pub chosen: Vec<bool>,
     /// Files being written, shown in their own window until closed.
     pub saving: Option<std::sync::Arc<std::sync::Mutex<Saving>>>,
+    /// Files to write of which some are already there: waiting on overwrite or new names.
+    pub confirm: Option<Vec<(std::path::PathBuf, String)>>,
 }
 
 impl Default for ExportState {
     fn default() -> Self {
-        ExportState { open: false, one_file: true, chosen: Vec::new(), saving: None }
+        ExportState { open: false, one_file: true, chosen: Vec::new(), saving: None, confirm: None }
     }
 }
 
@@ -440,19 +442,35 @@ impl App {
         egui::Frame::new().fill(theme::panel()).corner_radius(10.0).stroke(egui::Stroke::new(1.0, theme::line())).inner_margin(egui::Margin::symmetric(12, 8)).show(&mut ui, |ui| {
             ui.horizontal(|ui| {
                 let icon = if self.playing { Icon::Pause } else { Icon::Play };
-                if theme::icon_button(ui, icon, if self.playing { "Pause" } else { "Play" }).clicked() {
+                let play = theme::icon_button(ui, icon, if self.playing { "Pause" } else { "Play" });
+                if self.play_hint && !self.playing {
+                    // new toolpaths wait at the start: a pulsing ring and a word on what to do
+                    let t = ui.input(|i| i.time) as f32;
+                    let pulse = 0.5 + 0.5 * (t * 4.0).sin();
+                    let ring = play.rect.expand(2.0 + 3.0 * pulse);
+                    let fg = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("play hint")));
+                    fg.rect_stroke(ring, 8.0, egui::Stroke::new(2.0, theme::accent().gamma_multiply(0.5 + 0.5 * pulse)), egui::StrokeKind::Outside);
+                    let text = "Press play to run the simulation";
+                    let galley = fg.layout_no_wrap(text.into(), egui::FontId::proportional(13.0), theme::on_accent());
+                    let at = egui::Rect::from_min_size(egui::pos2(play.rect.left() - 4.0, play.rect.top() - 18.0 - galley.size().y), galley.size() + vec2(16.0, 8.0));
+                    fg.rect_filled(at, 6.0, theme::accent());
+                    fg.galley(at.min + vec2(8.0, 4.0), galley, theme::on_accent());
+                    ui.ctx().request_repaint();
+                }
+                if play.clicked() {
                     if !self.playing && self.shown >= n {
                         self.shown = 0;
                     }
                     self.playing = !self.playing;
+                    self.play_hint = false;
                 }
                 if theme::icon_button(ui, Icon::Stop, "Show the finished job").clicked() {
-                    (self.playing, self.shown, self.dirty) = (false, usize::MAX, true);
+                    (self.playing, self.shown, self.dirty, self.play_hint) = (false, usize::MAX, true, false);
                 }
                 let mut at = self.shown.min(n);
                 ui.spacing_mut().slider_width = (ui.available_width() - 250.0).max(80.0);
                 if ui.add(egui::Slider::new(&mut at, 0..=n).show_value(false)).changed() {
-                    (self.shown, self.playing, self.dirty) = (at, false, true);
+                    (self.shown, self.playing, self.dirty, self.play_hint) = (at, false, true, false);
                 }
                 let label = s.moves.get(at.max(1) - 1).filter(|_| at < n).map_or("done".to_string(), |m| {
                     let p = &s.passes[m.pass];
@@ -567,8 +585,55 @@ impl App {
         }
     }
 
+    /// Some of the files to save are already there: overwrite them, save under new names beside
+    /// them, or not save.
+    fn overwrite_window(&mut self, ctx: &egui::Context) {
+        let Some(files) = &self.export.confirm else { return };
+        let paths: Vec<std::path::PathBuf> = files.iter().map(|f| f.0.clone()).collect();
+        let there: Vec<&std::path::PathBuf> = paths.iter().filter(|p| p.exists()).collect();
+        let renamed = fresh_names(paths.clone());
+        let (mut choice, mut cancel) = (None, false);
+        egui::Modal::new(egui::Id::unique("overwrite g-code")).show(ctx, |ui| {
+            ui.set_width(520.0);
+            ui.heading(if there.len() == 1 { "This file is already there" } else { "These files are already there" });
+            for p in &there {
+                ui.monospace(p.display().to_string());
+            }
+            ui.add_space(4.0);
+            if let Some(first) = renamed.first() {
+                ui.small(format!("New files would be named like {}", first.file_name().map_or(String::new(), |f| f.to_string_lossy().into_owned())));
+            }
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if theme::primary(ui, true, "Overwrite").clicked() {
+                    choice = Some(true);
+                }
+                if ui.button("Save as new files").clicked() {
+                    choice = Some(false);
+                }
+                if ui.button("Cancel").clicked() {
+                    cancel = true;
+                }
+            });
+        });
+        if cancel {
+            self.export.confirm = None;
+        }
+        if let Some(overwrite) = choice
+            && let Some(mut files) = self.export.confirm.take()
+        {
+            if !overwrite {
+                for (f, p) in files.iter_mut().zip(renamed) {
+                    f.0 = p;
+                }
+            }
+            self.export.saving = Some(start_saving(files, ctx));
+        }
+    }
+
     pub(crate) fn export_window(&mut self, ctx: &egui::Context) {
         self.saving_window(ctx);
+        self.overwrite_window(ctx);
         if !self.export.open {
             return;
         }
@@ -630,7 +695,12 @@ impl App {
                 let stem = path.file_stem().map_or(name.clone(), |s| s.to_string_lossy().into_owned());
                 let ext = path.extension().map_or("nc".to_string(), |e| e.to_string_lossy().into_owned());
                 let files: Vec<(std::path::PathBuf, String)> = s.split.iter().enumerate().filter(|(i, _)| self.export.chosen[*i]).map(|(i, (tool, g))| (dir.join(format!("{stem}_T{}_{}.{ext}", i + 1, short(tool))), g.clone())).collect();
-                self.export.saving = Some(start_saving(files, ctx));
+                // the save dialog asked about the name given, not the files made from it
+                if files.iter().any(|f| f.0.exists()) {
+                    self.export.confirm = Some(files);
+                } else {
+                    self.export.saving = Some(start_saving(files, ctx));
+                }
                 open = false;
             }
         }
@@ -639,6 +709,18 @@ impl App {
         }
         self.export.open = open;
     }
+}
+
+/// `paths` renamed `name (2).nc`, or the first number that frees every one of them, so a set of
+/// programs saved again keeps one number between them.
+fn fresh_names(paths: Vec<std::path::PathBuf>) -> Vec<std::path::PathBuf> {
+    let named = |p: &std::path::Path, n: u32| {
+        let stem = p.file_stem().map_or(String::new(), |s| s.to_string_lossy().into_owned());
+        let ext = p.extension().map_or(String::new(), |e| format!(".{}", e.to_string_lossy()));
+        p.with_file_name(format!("{stem} ({n}){ext}"))
+    };
+    let n = (2..10_000).find(|&n| paths.iter().all(|p| !named(p, n).exists())).unwrap_or(10_000);
+    paths.iter().map(|p| named(p, n)).collect()
 }
 
 /// A tool run's name made fit for a file name: letters and digits, the rest as single
@@ -707,6 +789,18 @@ mod tests {
         assert!(s.failed[0].contains("c.nc"));
         assert_eq!(std::fs::read_to_string(dir.join("a.nc")).unwrap(), big);
         assert_eq!(s.done, s.total - 4, "the failed file's bytes are not counted as written");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// New names take the first number free for every file of the set.
+    #[test]
+    fn new_names_keep_one_number() {
+        let dir = std::env::temp_dir().join(format!("slicercam-names-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let files = vec![dir.join("job_T1.nc"), dir.join("job_T2.nc")];
+        assert_eq!(fresh_names(files.clone()), vec![dir.join("job_T1 (2).nc"), dir.join("job_T2 (2).nc")]);
+        std::fs::write(dir.join("job_T2 (2).nc"), "").unwrap();
+        assert_eq!(fresh_names(files), vec![dir.join("job_T1 (3).nc"), dir.join("job_T2 (3).nc")]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
