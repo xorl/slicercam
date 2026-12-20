@@ -423,6 +423,24 @@ impl Stock {
         }
         best.map(|b| b.1)
     }
+
+    /// How far along a ray it enters the stock block, if it does.
+    fn entry(&self, (o, d): (Vec3, Vec3)) -> Option<f64> {
+        let [sx, sy, sz] = self.size;
+        let (mut near, mut far) = (0.0_f64, f64::INFINITY);
+        for (oa, da, lo, hi) in [(o.x, d.x, 0.0, sx), (o.y, d.y, 0.0, sy), (o.z, d.z, -sz, 0.0)] {
+            if da.abs() < 1e-12 {
+                if oa < lo || oa > hi {
+                    return None;
+                }
+                continue;
+            }
+            let (a, b) = ((lo - oa) / da, (hi - oa) / da);
+            near = near.max(a.min(b));
+            far = far.min(a.max(b));
+        }
+        (near <= far).then_some(near)
+    }
 }
 
 /// A job saved as a `.scjob` file: what to open and every setting made for it.
@@ -500,8 +518,8 @@ impl Holder {
     }
 
     /// Where a view ray (work frame) first meets the model: the point in the model's frame and
-    /// that face's normal, turned towards the viewer.
-    pub fn pick(&self, size: [f64; 3], (o, d): (Vec3, Vec3)) -> Option<([f64; 3], [f64; 3])> {
+    /// that face's normal, turned towards the viewer, and how far along the ray it is.
+    pub fn pick(&self, size: [f64; 3], (o, d): (Vec3, Vec3)) -> Option<([f64; 3], [f64; 3], f64)> {
         let w = self.origin(size);
         let (o, d) = ([o.x + w[0], o.y + w[1], o.z + w[2]], [d.x, d.y, d.z]);
         let sub = |a: [f64; 3], b: [f64; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
@@ -527,7 +545,7 @@ impl Holder {
                 best = Some((t, [s * n[0] / l, s * n[1] / l, s * n[2] / l]));
             }
         }
-        best.map(|(t, n)| ([o[0] + d[0] * t, o[1] + d[1] * t, o[2] + d[2] * t], n))
+        best.map(|(t, n)| ([o[0] + d[0] * t, o[1] + d[1] * t, o[2] + d[2] * t], n, t))
     }
 
     /// Seats the stock by a clicked face: on a face looking up it sits on it, against a wall
@@ -650,7 +668,6 @@ pub(crate) struct App {
     /// The vise or fixture, and the vise files used before.
     holder: Option<Holder>,
     vises: Vec<std::path::PathBuf>,
-    seating: bool,
     placing_jaws: bool,
     sliced: Option<Sliced>,
     /// The job changed since it was calculated.
@@ -748,7 +765,6 @@ impl Default for App {
             model_path: None,
             project_path: None,
             vises: std::fs::read(vises_file()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default(),
-            seating: false,
             placing_jaws: false,
             sliced: None,
             stale: false,
@@ -1558,6 +1574,16 @@ mod tests {
     /// A step-jaw vise: narrow stock drops to the floor, wide stock onto the ledges; a click
     /// on a ledge seats it there, a click on a jaw face butts it up to it.
     #[test]
+    fn rays_enter_the_stock() {
+        let s = Stock { size: [50.0, 20.0, 10.0], part_at: [0.0; 3], jaws: Vec::new(), grip: 5.0, jaw_thickness: 15.0, jaw_overhang: 20.0, safe_z: 5.0, res: 0.2 };
+        let down = Vec3::new(0.0, 0.0, -1.0);
+        assert_eq!(s.entry((Vec3::new(10.0, 10.0, 30.0), down)), Some(30.0));
+        assert_eq!(s.entry((Vec3::new(60.0, 10.0, 30.0), down)), None);
+        // from the side, level with the stock: enters at x 0
+        assert_eq!(s.entry((Vec3::new(-5.0, 10.0, -5.0), Vec3::new(1.0, 0.0, 0.0))), Some(5.0));
+    }
+
+    #[test]
     fn seats_stock_in_a_vise() {
         let mut tris = cam::box_tris([0.0, 0.0, -20.0], [100.0, 50.0, -10.0]); // floor
         tris.extend(cam::box_tris([0.0, 0.0, -10.0], [10.0, 50.0, 20.0])); // left jaw
@@ -1570,10 +1596,10 @@ mod tests {
         h.drop(wide);
         assert_eq!(h.seat[2], 0.0);
         // looking down at the ledge, at x 12.5 in the vise: work x 0.5
-        let (p, n) = h.pick(wide, (Vec3::new(0.5, 5.0, 50.0), Vec3::new(0.0, 0.0, -1.0))).unwrap();
+        let (p, n, _) = h.pick(wide, (Vec3::new(0.5, 5.0, 50.0), Vec3::new(0.0, 0.0, -1.0))).unwrap();
         assert!((p[2] - 0.0).abs() < 1e-9 && n[2] > 0.99);
         // looking at the jaw's inner face from the right, below its top
-        let (p, n) = h.pick(wide, (Vec3::new(50.0, 5.0, -10.0), Vec3::new(-1.0, 0.0, 0.0))).unwrap();
+        let (p, n, _) = h.pick(wide, (Vec3::new(50.0, 5.0, -10.0), Vec3::new(-1.0, 0.0, 0.0))).unwrap();
         assert!(h.seat_on(wide, p, n));
         assert!((h.seat[0] - 10.0).abs() < 1e-9);
     }

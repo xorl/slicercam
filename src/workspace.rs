@@ -405,9 +405,11 @@ impl App {
                 && let Some(side) = self.stock.side_hit(ray)
             {
                 self.toggle_jaw(side);
-            } else if self.seating
+            } else if !self.previewing
                 && let Some(h) = &mut self.holder
-                && let Some((p, n)) = h.pick(self.stock.size, ray)
+                && let Some((p, n, t)) = h.pick(self.stock.size, ray)
+                // a click on the stock or part, in front of the vise, is not meant for the vise
+                && self.stock.entry(ray).is_none_or(|s| t < s)
             {
                 if h.seat_on(self.stock.size, p, n) {
                     (self.sliced, self.dirty) = (None, true);
@@ -740,7 +742,11 @@ impl App {
     fn workholding_ui(&mut self, ui: &mut egui::Ui) -> bool {
         let mut changed = false;
         ui.label("Vise jaws");
-        ui.toggle_value(&mut self.placing_jaws, "Click stock sides in the view to add or remove jaws");
+        // a framed button that stays lit while it is on: a bare toggle reads as plain text
+        let label = if self.placing_jaws { "Picking jaws: click stock sides in the view (click to stop)" } else { "Pick jaws in the view" };
+        if ui.add(egui::Button::new(label).selected(self.placing_jaws)).clicked() {
+            self.placing_jaws = !self.placing_jaws;
+        }
         let mut toggle = None;
         ui.horizontal(|ui| {
             for side in [Side::Front, Side::Back, Side::Left, Side::Right] {
@@ -792,8 +798,8 @@ impl App {
         }
         let size = self.stock.size;
         if let Some(h) = &mut self.holder {
-            ui.toggle_value(&mut self.seating, "Click the vise to seat the stock");
-            ui.small("A ledge or floor: the stock sits on it. A jaw face: the stock butts up to it.");
+            ui.label("Click the vise in the view to seat the stock:");
+            ui.small("a ledge or floor and the stock sits on it; a jaw face and the stock butts up to it. Undo puts it back.");
             ui.horizontal(|ui| {
                 if ui.button("Drop onto vise").clicked() {
                     h.drop(size);
@@ -810,8 +816,6 @@ impl App {
             for (k, axis) in AXES.iter().enumerate() {
                 changed |= num(ui, &format!("Stock corner {axis} in vise"), &mut h.seat[k], -2000.0..=2000.0, " mm");
             }
-        } else {
-            self.seating = false;
         }
         changed
     }
