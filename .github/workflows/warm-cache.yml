@@ -41,7 +41,7 @@ jobs:
       matrix:
         os: [macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+    timeout-minutes: 90 # a cold Rust build can take over 45 min
     steps:
       - uses: actions/checkout@v7
 

@@ -95,7 +95,7 @@ jobs:
           - os: windows-latest
             formats: nsis,wix
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 45 # cap on billed minutes if something hangs
+    timeout-minutes: 90 # a cold build (SolidCraft, wgpu, wasmtime: 600+ crates) took over 45 min on macOS
     steps:
       - uses: actions/checkout@v7
 
