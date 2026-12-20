@@ -401,11 +401,17 @@ pub fn auto_ops(m: &Machine, material: &str, part: &[Tri], avoid: &[Tri], setup:
     } else {
         notes.push(format!("no finishing pass: no flat has finishing data for {material}"));
     }
-    // Through the stock: cut it out last, with a flat that has slotting (or roughing) data.
-    if setup.floor <= -setup.stock[2] + 0.01 {
-        let cutter = flats.iter().find(|t| t.cutting_for(material, OpKind::Contour).is_some_and(|r| r.op == Some(OpKind::Contour))).copied().unwrap_or(big);
+    // Through the stock, or with the stock round the part kept: a 2D contour round the outline
+    // last, the other passes staying over the part. With a smaller flat than the bulk rougher
+    // that reaches the depth: a narrower slot, and gentler on the tool buried full width. The
+    // biggest such flat with slotting data, else with roughing data, else the rougher.
+    let through = setup.floor <= -setup.stock[2] + 0.01;
+    if through || setup.keep_outside {
+        let slots = |t: &Tool| t.cutting_for(material, OpKind::Contour).is_some_and(|r| r.op == Some(OpKind::Contour));
+        let smaller = || flats.iter().copied().filter(|t| t.diameter < big.diameter - 1e-9 && t.diameter >= 2.0);
+        let cutter = smaller().filter(|t| slots(t)).max_by(|a, b| a.diameter.total_cmp(&b.diameter)).or_else(|| smaller().max_by(|a, b| a.diameter.total_cmp(&b.diameter))).unwrap_or(big);
         ops.push(op(OpKind::Contour, cutter, 0.0));
-        notes.push(format!("cut out round the outline with {}, over the tabs", cutter.name));
+        notes.push(format!("2D contour round the outline with {}{}", cutter.name, if through { ", over the tabs" } else { ", leaving the stock round it" }));
     }
     if !ops.iter().any(|o| o.kind == OpKind::Drill) && setup.holes.is_empty() {
         notes.push("no round holes found (they come from the exact faces of STEP and similar files)".into());

@@ -795,6 +795,7 @@ impl App {
         });
         egui::CollapsingHeader::new(egui::RichText::new("Heights and accuracy").strong()).show(ui, |ui| {
             changed |= num(ui, "Safe height above the work", &mut self.stock.safe_z, 0.5..=100.0, " mm");
+            changed |= num(ui, "Keep away from the vise", &mut self.stock.vise_gap, 0.0..=50.0, " mm");
             changed |= num(ui, "Resolution", &mut self.stock.res, 0.02..=2.0, " mm");
             ui.small("Height map cell size. Smaller is more accurate and slower.");
         });

@@ -337,6 +337,8 @@ impl Model {
             safe_z: stock.safe_z,
             res: stock.res,
             keep_outside: stock.keep_outside,
+            vise_gap: stock.vise_gap,
+            tabs: Vec::new(),
             progress: None,
         };
         (part, setup)
@@ -404,6 +406,14 @@ pub struct Stock {
     /// wide, instead of clearing the whole stock down to the part's floor. Off in older jobs.
     #[serde(default)]
     pub keep_outside: bool,
+    /// How far the tool's edge keeps from the vise and jaws sideways: nothing is cut below
+    /// their top closer than this. 3 mm in jobs saved before it existed too.
+    #[serde(default = "vise_gap")]
+    pub vise_gap: f64,
+}
+
+fn vise_gap() -> f64 {
+    3.0
 }
 
 impl Stock {
@@ -925,7 +935,7 @@ impl Default for App {
             saved: Vec::new(),
             material: String::new(),
             ops: Vec::new(),
-            stock: Stock { size: [100.0, 100.0, 20.0], part_at: [5.0, 5.0, 0.0], jaws: Vec::new(), grip: 5.0, jaw_thickness: 15.0, jaw_overhang: 20.0, safe_z: 5.0, res: 0.2, centred: true, keep_outside: true },
+            stock: Stock { size: [100.0, 100.0, 20.0], part_at: [5.0, 5.0, 0.0], jaws: Vec::new(), grip: 5.0, jaw_thickness: 15.0, jaw_overhang: 20.0, safe_z: 5.0, res: 0.2, centred: true, keep_outside: true, vise_gap: 3.0 },
             model: None,
             holder: None,
             model_path: None,
@@ -1730,7 +1740,7 @@ fn slice_job(part: &[Tri], avoid: &[Tri], setup: &cam::Setup, passes: Vec<Pass>,
             (p.span, p.base) = (1.0 / sides.len() as f32, k as f32 / sides.len() as f32);
         }
         let label = if two_sided { ["Side A: ", "Side B: "][k] } else { "" };
-        let mut avoid = avoid.to_vec();
+        let avoid = avoid.to_vec();
         if let Some(opts) = tabs
             && k + 1 == sides.len()
         {
@@ -1740,7 +1750,7 @@ fn slice_job(part: &[Tri], avoid: &[Tri], setup: &cam::Setup, passes: Vec<Pass>,
                     cam::TabStyle::Tabs => {
                         let t = cam::tabs(part, &setup, d_max, &opts);
                         s.tabs = if k == 1 { cam::flip(&t, setup.stock) } else { t.clone() };
-                        avoid.extend(t);
+                        setup.tabs = t;
                     }
                     cam::TabStyle::Skin => {
                         let skin = opts.height.unwrap_or(0.3);
@@ -1790,7 +1800,7 @@ mod tests {
     /// The part's place in the middle of the stock, and whether it is there.
     #[test]
     fn centres_the_part_in_the_stock() {
-        let mut s = Stock { size: [100.0, 60.0, 12.0], part_at: [0.0; 3], jaws: Vec::new(), grip: 5.0, jaw_thickness: 15.0, jaw_overhang: 20.0, safe_z: 5.0, res: 0.2, centred: true, keep_outside: false };
+        let mut s = Stock { size: [100.0, 60.0, 12.0], part_at: [0.0; 3], jaws: Vec::new(), grip: 5.0, jaw_thickness: 15.0, jaw_overhang: 20.0, safe_z: 5.0, res: 0.2, centred: true, keep_outside: false, vise_gap: 3.0 };
         let part = [80.0, 50.0, 10.0];
         assert_eq!(s.centre_of(part), [10.0, 5.0]);
         assert!(!s.is_centred(part));
@@ -1806,6 +1816,7 @@ mod tests {
         let old = r#"{"size":[98.0,121.0,12.0],"part_at":[3.0,7.0,0.0],"jaws":[],"grip":5.0,"jaw_thickness":15.0,"jaw_overhang":20.0,"safe_z":5.0,"res":0.2}"#;
         let s: Stock = serde_json::from_str(old).unwrap();
         assert!(!s.centred && !s.keep_outside);
+        assert_eq!(s.vise_gap, 3.0, "old jobs keep clear of the vise too");
     }
 
     /// A whole write lands the bytes and leaves no temporary file behind.
@@ -1880,7 +1891,7 @@ mod tests {
     /// on a ledge seats it there, a click on a jaw face butts it up to it.
     #[test]
     fn rays_enter_the_stock() {
-        let s = Stock { size: [50.0, 20.0, 10.0], part_at: [0.0; 3], jaws: Vec::new(), grip: 5.0, jaw_thickness: 15.0, jaw_overhang: 20.0, safe_z: 5.0, res: 0.2, centred: false, keep_outside: false };
+        let s = Stock { size: [50.0, 20.0, 10.0], part_at: [0.0; 3], jaws: Vec::new(), grip: 5.0, jaw_thickness: 15.0, jaw_overhang: 20.0, safe_z: 5.0, res: 0.2, centred: false, keep_outside: false, vise_gap: 3.0 };
         let down = Vec3::new(0.0, 0.0, -1.0);
         assert_eq!(s.entry((Vec3::new(10.0, 10.0, 30.0), down)), Some(30.0));
         assert_eq!(s.entry((Vec3::new(60.0, 10.0, 30.0), down)), None);

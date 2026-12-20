@@ -181,6 +181,11 @@ pub struct Setup {
     /// Leave the material outside the part: every pass works only over the part and a ring a
     /// tool wide round it (the slot that frees the part), not the whole stock.
     pub keep_outside: bool,
+    /// How far the tool's edge stays from the vise and jaws, sideways: nothing is cut below
+    /// their top closer than this.
+    pub vise_gap: f64,
+    /// Tabs holding the part in the stock: obstacles like the vise, but without the gap.
+    pub tabs: Vec<Tri>,
     /// Where planning has got to, for a progress bar.
     pub progress: Option<Tracker>,
 }
@@ -276,6 +281,26 @@ impl Heightmap {
     fn with(mut self, o: &Heightmap) -> Heightmap {
         self.h.iter_mut().zip(&o.h).for_each(|(a, b)| *a = a.max(*b));
         self
+    }
+
+    /// Every cell raised to the highest within `by` sideways (a square round it): what lies
+    /// within that distance of anything counts as that thing.
+    fn grown_by(&self, by: f64) -> Heightmap {
+        let n = (by / self.res).ceil().max(1.0) as i64;
+        // rows, then columns: a square n cells out each way
+        let mut rows = Heightmap { h: self.h.clone(), ..*self };
+        for j in 0..self.ny as i64 {
+            for i in 0..self.nx as i64 {
+                rows.h[j as usize * self.nx + i as usize] = (-n..=n).map(|d| self.at(i + d, j)).fold(f64::NEG_INFINITY, f64::max);
+            }
+        }
+        let mut g = Heightmap { h: rows.h.clone(), ..*self };
+        for j in 0..self.ny as i64 {
+            for i in 0..self.nx as i64 {
+                g.h[j as usize * self.nx + i as usize] = (-n..=n).map(|d| rows.at(i, j + d)).fold(f64::NEG_INFINITY, f64::max);
+            }
+        }
+        g
     }
 
     /// Each cell raised to its highest neighbour: an edge between samples is not missed. For
@@ -638,7 +663,10 @@ pub fn plan(part: &[Tri], avoid: &[Tri], setup: &Setup, passes: &[Pass]) -> Resu
     setup.tell(0.0, || "Mapping the part and what holds it".into());
     let (lo, hi) = grid(setup.stock, passes.iter().map(|p| p.d).fold(0.0, f64::max), res);
     let part_map = Heightmap::of(part, lo, hi, res, setup.floor);
-    let obstacles = Heightmap::of(part, lo, hi, res, setup.floor).with(&Heightmap::of(avoid, lo, hi, res, setup.floor).grown());
+    // The vise and jaws, kept `vise_gap` away from sideways (at least a cell); tabs as they are.
+    let vise = Heightmap::of(avoid, lo, hi, res, setup.floor);
+    let vise = if setup.vise_gap > res { vise.grown_by(setup.vise_gap) } else { vise.grown() };
+    let obstacles = Heightmap::of(part, lo, hi, res, setup.floor).with(&vise).with(&Heightmap::of(&setup.tabs, lo, hi, res, setup.floor));
     // With a cutout, the slot round the outline is its work and what lies outside it scrap: the
     // rest only works over the part, as far out as its tool's radius.
     let cutout = passes.iter().any(|p| p.op == OpKind::Contour);
@@ -661,12 +689,12 @@ pub fn plan(part: &[Tri], avoid: &[Tri], setup: &Setup, passes: &[Pass]) -> Resu
         };
         let start = path.moves.len();
         let mut skipped = 0;
-        // With a cutout, or with the material outside the part left standing: only over the part
-        // and as far out as the tool's radius (a tool-wide slot round it), not the whole stock.
-        // (the outside kept: the slot is 1.5 tools wide, so chips have room and the tool is not
-        // buried full width all the way down)
+        // With a cutout, the 2D contour cuts the outline: every other pass stays over the part
+        // (its centre over the part's footprint), leaving the stock round it standing. With the
+        // stock round the part kept and no contour, the passes cut the slot themselves, 1.5 tools
+        // wide so chips have room and the tool isn't buried full width all the way down.
         let reach = if cutout {
-            Some(Cutter::new(ToolKind::Flat, p.d + 2.0 * res, res))
+            (p.op != OpKind::Contour).then(|| Cutter::new(ToolKind::Flat, 2.0 * res, res))
         } else {
             setup.keep_outside.then(|| Cutter::new(ToolKind::Flat, 2.0 * p.d + 2.0 * res, res))
         };
@@ -1388,6 +1416,47 @@ mod tests {
         assert_eq!(t.len() / 12, 10);
         let small = box_tris([10.0, 10.0, -10.0], [30.0, 30.0, 0.0]);
         assert_eq!(tabs(&small, &setup, 3.175, &TabOpts::default()).len() / 12, 8);
+    }
+
+    /// The tool's edge keeps `vise_gap` from the jaws sideways below their top.
+    #[test]
+    fn keeps_away_from_the_vise() {
+        // a jaw along the stock's left side, its top 4 below the stock top
+        let jaw = box_tris([-15.0, -10.0, -20.0], [0.0, 50.0, -4.0]);
+        let setup = Setup { stock: [40.0, 40.0, 10.0], floor: -10.0, safe_z: 5.0, res: 0.2, vise_gap: 3.0, ..Default::default() };
+        let p = pass(OpKind::Rough, 6.0, 2.4, 0.0);
+        let moves = plan(&[], &jaw, &setup, std::slice::from_ref(&p)).unwrap().moves;
+        for m in moves.iter().filter(|m| m.p[2] < -4.0 - 1e-6) {
+            // tool edge at x - r: at least the gap from the jaw face at x 0
+            assert!(m.p[0] - p.d / 2.0 >= 3.0 - setup.res - 1e-9, "cut {:?} is within the gap", m.p);
+        }
+        assert!(moves.iter().any(|m| m.p[2] < -9.9 && m.p[0] < 10.0), "did not cut down beside the gap");
+    }
+
+    /// With a 2D contour, roughing stays over the part (tool centre over its footprint) and the
+    /// contour alone cuts round it; the stock further out is left.
+    #[test]
+    fn with_a_contour_roughing_stays_over_the_part() {
+        let (lo, hi) = (20.0, 40.0);
+        // a raised boss on a plate, the plate's top 3 below the stock top
+        let mut part = box_tris([lo, lo, -6.0], [hi, hi, -3.0]);
+        part.extend(box_tris([25.0, 25.0, -3.0], [35.0, 35.0, 0.0]));
+        let setup = Setup { stock: [60.0, 60.0, 8.0], floor: -6.0, safe_z: 5.0, res: 0.2, keep_outside: true, ..Default::default() };
+        let rough = pass(OpKind::Rough, 6.0, 2.4, 0.0);
+        let contour = Pass { stepover: 3.175, ..pass(OpKind::Contour, 3.175, 3.175, 0.0) };
+        let moves = plan(&part, &[], &setup, &[rough, contour.clone()]).unwrap().moves;
+        let out = |m: &Move| {
+            let dx = (lo - m.p[0]).max(m.p[0] - hi).max(0.0);
+            let dy = (lo - m.p[1]).max(m.p[1] - hi).max(0.0);
+            (dx * dx + dy * dy).sqrt()
+        };
+        for m in moves.iter().filter(|m| m.pass == 0 && !m.rapid && m.p[2] < -1e-6) {
+            assert!(out(m) <= setup.res + 1e-9, "roughing cut outside the part at {:?}", m.p);
+        }
+        assert!(moves.iter().any(|m| m.pass == 0 && !m.rapid && m.p[2] < -2.9), "roughing left the plate top");
+        let ring: Vec<_> = moves.iter().filter(|m| m.pass == 1 && !m.rapid && m.p[2] < -5.9).collect();
+        assert!(!ring.is_empty(), "the contour did not reach the floor");
+        assert!(ring.iter().all(|m| (out(m) - contour.d / 2.0).abs() < 0.5), "the contour is off the outline");
     }
 
     /// A part cut free keeps its tabs (one a side here) bridging it to the stock, at the floor.
