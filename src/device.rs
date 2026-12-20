@@ -373,7 +373,7 @@ impl App {
         }
         ui.separator();
         for (page, icon, label) in [
-            (Page::Control, Icon::Move, "Control"),
+            (Page::Control, Icon::Move, "Jog and zero"),
             (Page::Wizard, Icon::Setup, "Zeroing guide"),
             (Page::Camera, Icon::Camera, "Camera"),
             (Page::Diagnostics, Icon::Log, "Diagnostics"),
@@ -664,7 +664,7 @@ impl App {
         let rect = ui.available_rect_before_wrap();
         self.dev.view.ui(ui);
         if self.sliced.is_none() {
-            ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, "Calculate a job on the Plan tab to see it here", egui::FontId::proportional(14.0), theme::muted());
+            ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, "Generate a job's toolpaths on the Prepare tab to see it here", egui::FontId::proportional(14.0), theme::muted());
         }
         // camera inset
         if let Some(t) = self.dev.stream.as_ref().and_then(|s| s.texture.as_ref())
@@ -728,13 +728,13 @@ impl App {
             }
             (None, Some(_)) => {
                 ui.label("Job done.");
-                if ui.button("Run again").clicked() {
+                if ui.button("Start again").clicked() {
                     self.next_program = 0;
                 }
             }
             (None, None) => {
-                ui.weak("Calculate a job on the Plan tab first.");
-                if ui.button("Go to Plan").clicked() {
+                ui.weak("Generate a job's toolpaths on the Prepare tab first.");
+                if ui.button("Go to Prepare").clicked() {
                     self.tab = Tab::Cam;
                 }
             }
@@ -751,7 +751,7 @@ impl App {
 
     /// Step by step: stock, origin, a check of the outline, then run.
     fn wizard(&mut self, ui: &mut egui::Ui) {
-        const STEPS: [&str; 4] = ["Stock", "Origin", "Check", "Run"];
+        const STEPS: [&str; 4] = ["Stock", "Origin", "Check", "Start"];
         ui.add_space(8.0);
         ui.horizontal(|ui| {
             for (i, s) in STEPS.iter().enumerate() {
@@ -824,19 +824,19 @@ impl App {
                 }
             }
             _ => {
-                ui.heading("Run the job");
+                ui.heading("Start the job");
                 match &self.sliced {
                     Some(s) => {
                         ui.label(format!("{} program{} to run.", s.split.len(), if s.split.len() == 1 { "" } else { "s" }));
                         if self.dev.stream.is_some() {
                             ui.label("The camera is on: watch the first cuts from here.");
                         }
-                        if ui.button("Go to Control to start").clicked() {
+                        if ui.button("Go to Jog and zero to start").clicked() {
                             self.dev.page = Page::Control;
                         }
                     }
                     None => {
-                        ui.weak("Calculate a job on the Plan tab first.");
+                        ui.weak("Generate a job's toolpaths on the Prepare tab first.");
                     }
                 }
             }
@@ -882,7 +882,7 @@ impl App {
             } else if theme::primary(ui, !self.machine().camera.trim().is_empty(), "Start").clicked() {
                 self.start_stream();
             }
-            ui.checkbox(&mut self.dev.inset, "Show it over the Control view");
+            ui.checkbox(&mut self.dev.inset, "Show it over the Jog and zero view");
         });
         theme::section(ui, "Stream address");
         let m = &mut self.machines[self.current];

@@ -191,6 +191,10 @@ pub struct Setup {
     pub cut_out_at: Option<f64>,
     /// Cut through the stock and add tabs even with nothing holding it off the spoilboard.
     pub force_through: bool,
+    /// One side of two: the floor holds only where none of the part is below it. Over the part
+    /// every pass goes on down to its surface, past the floor if need be, since from the other
+    /// side the part itself is in the way.
+    pub to_surface: bool,
     /// Where planning has got to, for a progress bar.
     pub progress: Option<Tracker>,
 }
@@ -279,6 +283,14 @@ impl Heightmap {
                 }
             }
         }
+        hm
+    }
+
+    /// The top surface of `tris`, even below `floor`; `floor` where there is none of it.
+    fn of_surface(tris: &[Tri], lo: [f64; 2], hi: [f64; 2], res: f64, floor: f64) -> Heightmap {
+        let mut hm = Heightmap::of(tris, lo, hi, res, f64::NEG_INFINITY);
+        hm.h.iter_mut().filter(|v| **v == f64::NEG_INFINITY).for_each(|v| *v = floor);
+        hm.outside = floor;
         hm
     }
 
@@ -647,7 +659,11 @@ fn grid(stock: [f64; 3], d_max: f64, res: f64) -> ([f64; 2], [f64; 2]) {
 pub fn plan(part: &[Tri], avoid: &[Tri], setup: &Setup, passes: &[Pass]) -> Result<Plan, String> {
     let [sx, sy, _] = setup.stock;
     let res = setup.res;
-    let depth = -setup.floor;
+    // The part's lowest point, and the deepest any pass goes: the floor, or with `to_surface`
+    // the part's surface where that lies lower.
+    let low = part.iter().flatten().map(|p| p[2]).fold(f64::INFINITY, f64::min).max(-setup.stock[2]);
+    let deepest = if setup.to_surface && low.is_finite() { setup.floor.min(low) } else { setup.floor };
+    let depth = -deepest;
     for p in passes {
         // how deep into the stock this pass goes
         let depth = match p.op {
@@ -670,7 +686,7 @@ pub fn plan(part: &[Tri], avoid: &[Tri], setup: &Setup, passes: &[Pass]) -> Resu
             _ => matches!(p.tool, ToolKind::Flat | ToolKind::Ball),
         };
         if !fits {
-            return Err(format!("{} ({:?}) cannot do {:?}", p.tool_name, p.tool, p.op));
+            return Err(format!("{} ({:?}) cannot {}", p.tool_name, p.tool, crate::op_label(p.op).to_lowercase()));
         }
         if !p.center_cutting && p.ramp_angle.is_none_or(|a| a <= 0.0 || a >= 90.0) {
             return Err(format!("{} does not cut at its centre and has no ramp angle (0-90°) to enter material with", p.tool_name));
@@ -678,13 +694,24 @@ pub fn plan(part: &[Tri], avoid: &[Tri], setup: &Setup, passes: &[Pass]) -> Resu
     }
     setup.tell(0.0, || "Mapping the part and what holds it".into());
     let (lo, hi) = grid(setup.stock, passes.iter().map(|p| p.d).fold(0.0, f64::max), res);
-    let part_map = Heightmap::of(part, lo, hi, res, setup.floor);
+    let part_at = |floor: f64| {
+        if setup.to_surface { Heightmap::of_surface(part, lo, hi, res, floor) } else { Heightmap::of(part, lo, hi, res, floor) }
+    };
+    // The part's whole outline from above, at any depth: what the cutout goes round and the
+    // other passes keep over, though some of it lies below the floor.
+    let under = if low.is_finite() { low.min(setup.floor) - 1.0 } else { setup.floor - 1.0 };
+    let outline = Heightmap::of(part, lo, hi, res, under);
     // The vise and jaws, kept `vise_gap` away from sideways (at least a cell); tabs as they are.
+    // Where neither is, below everything with `to_surface`, so neither raises the part's
+    // surface under the floor back up to it.
+    let nothing = |floor: f64| {
+        if setup.to_surface { under.min(floor) } else { floor }
+    };
     let vise_at = |floor: f64| {
-        let v = Heightmap::of(avoid, lo, hi, res, floor);
+        let v = Heightmap::of(avoid, lo, hi, res, nothing(floor));
         if setup.vise_gap > res { v.grown_by(setup.vise_gap) } else { v.grown() }
     };
-    let obstacles_at = |floor: f64, vise: &Heightmap| Heightmap::of(part, lo, hi, res, floor).with(vise).with(&Heightmap::of(&setup.tabs, lo, hi, res, floor));
+    let obstacles_at = |floor: f64, vise: &Heightmap| part_at(floor).with(vise).with(&Heightmap::of(&setup.tabs, lo, hi, res, nothing(floor)));
     let vise = vise_at(setup.floor);
     let obstacles = obstacles_at(setup.floor, &vise);
     // With a cutout, the slot round the outline is its work and what lies outside it scrap: the
@@ -702,7 +729,7 @@ pub fn plan(part: &[Tri], avoid: &[Tri], setup: &Setup, passes: &[Pass]) -> Resu
     // ponytail: each pass weighs the same on the bar; weigh by area x depth if it lies too much
     let of = passes.len().max(1) as f64;
     for (n, p) in passes.iter().enumerate() {
-        setup.tell(n as f64 / of, || format!("{}: {:?}", p.tool_name, p.op));
+        setup.tell(n as f64 / of, || format!("{}: {}", p.tool_name, crate::op_label(p.op)));
         let cutter = match (p.tool, p.angle) {
             (ToolKind::Chamfer, Some(a)) => Cutter::vee(p.d, a, p.tip_d, res),
             _ => Cutter::new(p.tool, p.d, res),
@@ -718,18 +745,18 @@ pub fn plan(part: &[Tri], avoid: &[Tri], setup: &Setup, passes: &[Pass]) -> Resu
         } else {
             setup.keep_outside.then(|| Cutter::new(ToolKind::Flat, 2.0 * p.d + 2.0 * res, res))
         };
-        let near = |x: f64, y: f64| reach.as_ref().is_none_or(|k| k.z(&part_map, x, y) > setup.floor + 0.01);
+        let near = |x: f64, y: f64| reach.as_ref().is_none_or(|k| k.z(&outline, x, y) > under + 0.01);
         {
             let c = Ctx { obstacles: &obstacles, stock: &stock, cutter: &cutter, pass: p, n, safe, res };
             match p.op {
                 OpKind::Face | OpKind::Rough => {
                     let ys = rows(p.stepover);
                     let cl: Vec<Vec<f64>> = ys.iter().map(|&y| xs.iter().map(|&x| cutter.z(&obstacles, x, y) + p.leave).collect()).collect();
-                    let bottom = if p.op == OpKind::Face { top(part).unwrap_or(0.0).min(0.0) } else { setup.floor };
+                    let bottom = if p.op == OpKind::Face { top(part).unwrap_or(0.0).min(0.0) } else { deepest };
                     let mut z = 0.0;
                     while z > bottom + 1e-9 {
                         z = (z - p.step_down).max(bottom);
-                        setup.tell((n as f64 + z / bottom.min(-1e-9)) / of, || format!("{}: {:?} at Z {z:.2}", p.tool_name, p.op));
+                        setup.tell((n as f64 + z / bottom.min(-1e-9)) / of, || format!("{}: {} at Z {z:.2}", p.tool_name, crate::op_label(p.op)));
                         // Runs: where the tool fits at this depth and stock is still there.
                         let mut runs: Vec<(usize, [f64; 3], [f64; 3])> = Vec::new();
                         for (r, &y) in ys.iter().enumerate() {
@@ -785,8 +812,8 @@ pub fn plan(part: &[Tri], avoid: &[Tri], setup: &Setup, passes: &[Pass]) -> Resu
                     let cl: Vec<Vec<f64>> = ys.iter().map(|&y| xs.iter().map(|&x| cutter.z(&obstacles, x, y)).collect()).collect();
                     let top_of_part = top(part).unwrap_or(0.0).min(0.0);
                     let mut z = top_of_part;
-                    while z > setup.floor + 1e-9 {
-                        z = (z - p.step_down).max(setup.floor);
+                    while z > deepest + 1e-9 {
+                        z = (z - p.step_down).max(deepest);
                         let loops = contours(&cl, &xs, &ys, z, &|x, y| cutter.z(&obstacles, x, y));
                         for (k, lp) in loops.iter().enumerate() {
                             // with a cutout, the outline is its work
@@ -929,16 +956,17 @@ pub fn plan(part: &[Tri], avoid: &[Tri], setup: &Setup, passes: &[Pass]) -> Resu
                     let bottom = setup.cut_out_at.unwrap_or(setup.floor).min(setup.floor);
                     let deeper = (bottom < setup.floor - 1e-9).then(|| {
                         let v = vise_at(bottom);
-                        (Heightmap::of(part, lo, hi, res, bottom), obstacles_at(bottom, &v), v)
+                        (obstacles_at(bottom, &v), v)
                     });
-                    let (part_map, obstacles, vise) = match &deeper {
-                        Some((p, o, v)) => (p, o, v),
-                        None => (&part_map, &obstacles, &vise),
+                    let (obstacles, vise) = match &deeper {
+                        Some((o, v)) => (o, v),
+                        None => (&obstacles, &vise),
                     };
                     let ys: Vec<f64> = (0..=(sy / res).ceil() as usize).map(|j| (j as f64 * res).min(sy)).collect();
-                    let level = bottom + 0.01;
-                    let cl: Vec<Vec<f64>> = ys.iter().map(|&y| xs.iter().map(|&x| cutter.z(part_map, x, y)).collect()).collect();
-                    let loops = contours(&cl, &xs, &ys, level, &|x, y| cutter.z(part_map, x, y));
+                    // round the whole outline, however low its widest part lies
+                    let level = under + 0.01;
+                    let cl: Vec<Vec<f64>> = ys.iter().map(|&y| xs.iter().map(|&x| cutter.z(&outline, x, y)).collect()).collect();
+                    let loops = contours(&cl, &xs, &ys, level, &|x, y| cutter.z(&outline, x, y));
                     let mut z = 0.0;
                     // how much of the way round, at the bottom, the vise keeps it from
                     let (mut blocked, mut round) = (0usize, 0usize);
@@ -1021,7 +1049,7 @@ pub fn plan(part: &[Tri], avoid: &[Tri], setup: &Setup, passes: &[Pass]) -> Resu
         }
         if skipped > 0 {
             let why = if p.center_cutting { "it could not get in" } else { "too small to ramp into; tick Centre cutting on the tool if it is one" };
-            warnings.push(format!("{} ({:?}): {skipped} places left uncut, {why}", p.tool_name, p.op));
+            warnings.push(format!("{} ({}): {skipped} places left uncut, {why}", p.tool_name, crate::op_label(p.op)));
         }
         if let Some(cur) = path.at() {
             path.push(true, [cur[0], cur[1], safe], layer.saturating_sub(1), n);

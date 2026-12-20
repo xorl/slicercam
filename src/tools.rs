@@ -411,7 +411,7 @@ pub fn auto_ops(m: &Machine, material: &str, part: &[Tri], avoid: &[Tri], setup:
         let smaller = || flats.iter().copied().filter(|t| t.diameter < big.diameter - 1e-9 && t.diameter >= 2.0);
         let cutter = smaller().filter(|t| slots(t)).max_by(|a, b| a.diameter.total_cmp(&b.diameter)).or_else(|| smaller().max_by(|a, b| a.diameter.total_cmp(&b.diameter))).unwrap_or(big);
         ops.push(op(OpKind::Contour, cutter, 0.0));
-        notes.push(format!("2D contour round the outline with {}{}", cutter.name, if through { ", over the tabs" } else { ", leaving the stock round it" }));
+        notes.push(format!("cut out round the outline with {}{}", cutter.name, if through { ", over the tabs" } else { ", leaving the stock round it" }));
     }
     if !ops.iter().any(|o| o.kind == OpKind::Drill) && setup.holes.is_empty() {
         notes.push("no round holes found (they come from the exact faces of STEP and similar files)".into());
