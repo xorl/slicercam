@@ -1142,6 +1142,21 @@ impl eframe::App for App {
         if self.link.is_some() || self.gwatch.is_some() || self.dev.stream.is_some() || self.dev.busy.is_some() {
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(80));
         }
+        // A job's errors, alarms, holds and stops, with the line they hit.
+        let mut alerts = Vec::new();
+        if let Some(l) = &self.link
+            && let Ok(mut m) = l.machine.lock()
+        {
+            alerts.append(&mut m.alerts);
+        }
+        if let Some(w) = &self.gwatch
+            && let Ok(mut g) = w.state.lock()
+        {
+            alerts.append(&mut g.alerts);
+        }
+        for a in alerts {
+            self.say(Level::Warning, a);
+        }
         // Errors and notes set anywhere land in the log.
         if let Some(e) = self.error.take() {
             self.say(Level::Error, e);
