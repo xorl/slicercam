@@ -337,12 +337,15 @@ pub fn auto_ops(m: &Machine, material: &str, part: &[Tri], avoid: &[Tri], setup:
     let drills: Vec<&Tool> = m.tools.iter().filter(|t| t.kind == ToolKind::Drill && ready(t, OpKind::Drill, false).is_some()).collect();
     let mut used_drills: Vec<&Tool> = Vec::new();
     let mut bore_with: Vec<&Tool> = Vec::new();
+    let (mut drilled, mut bored) = (0, 0);
     for h in &setup.holes {
         if let Some(&d) = drills.iter().find(|d| (d.diameter - h.d).abs() <= 0.05) {
+            drilled += 1;
             if !used_drills.iter().any(|u| u.name == d.name) {
                 used_drills.push(d);
             }
         } else if let Some(&t) = flats.iter().find(|t| t.diameter + 0.1 <= h.d && ready(t, OpKind::Bore, true).is_some()) {
+            bored += 1;
             if !bore_with.iter().any(|u| u.name == t.name) {
                 bore_with.push(t);
             }
@@ -359,7 +362,9 @@ pub fn auto_ops(m: &Machine, material: &str, part: &[Tri], avoid: &[Tri], setup:
         ops.push(op(OpKind::Bore, t, 0.0));
     }
     if !setup.holes.is_empty() {
-        notes.push(format!("{} holes: {} drilled, the rest bored", setup.holes.len(), setup.holes.iter().filter(|h| drills.iter().any(|d| (d.diameter - h.d).abs() <= 0.05)).count()));
+        let left = setup.holes.len() - drilled - bored;
+        let uncut = if left > 0 { format!(", {left} left uncut") } else { String::new() };
+        notes.push(format!("{} holes: {drilled} drilled, {bored} bored{uncut}", setup.holes.len()));
     }
     // Countersinks: a V tool of their angle.
     let mut sinks: Vec<&Tool> = Vec::new();

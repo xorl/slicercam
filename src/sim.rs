@@ -408,6 +408,48 @@ impl App {
     }
 
     /// The export dialog: which programs, one file or one per tool, save or send.
+    /// Two-sided playback stopped where the part is turned over: what to do on the machine there.
+    pub(crate) fn turn_over_window(&mut self, ctx: &egui::Context) {
+        if !self.turn_note || !self.previewing {
+            self.turn_note = false;
+            return;
+        }
+        let mut open = true;
+        egui::Window::new("Turn the part over").open(&mut open).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_TOP, [0.0, 70.0]).show(ctx, |ui| {
+            ui.set_width(360.0);
+            ui.label("Side A is done. On the machine, before side B:");
+            ui.add_space(6.0);
+            for (n, step) in [
+                "Turn the part over front to back: the front edge goes to the back, left stays left.",
+                "Clamp it down again, flat, in the same place.",
+                "Re-zero (index) X and Y on the stock's front-left corner.",
+                "Re-zero Z on the new top.",
+            ]
+            .iter()
+            .enumerate()
+            {
+                ui.horizontal_wrapped(|ui| {
+                    ui.strong(format!("{}.", n + 1));
+                    ui.label(*step);
+                });
+            }
+            ui.add_space(4.0);
+            ui.weak("The job pauses here (M0) so you can, or side B comes as its own files.");
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if theme::primary(ui, true, "Carry on with side B").clicked() {
+                    (self.turn_note, self.playing) = (false, true);
+                }
+                if ui.button("Stay here").clicked() {
+                    self.turn_note = false;
+                }
+            });
+        });
+        if !open {
+            self.turn_note = false;
+        }
+    }
+
     pub(crate) fn export_window(&mut self, ctx: &egui::Context) {
         if !self.export.open {
             return;

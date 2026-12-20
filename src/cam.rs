@@ -1234,6 +1234,235 @@ pub fn flip(tris: &[Tri], stock: [f64; 3]) -> Vec<Tri> {
     tris.iter().map(|t| [f(t[0]), f(t[2]), f(t[1])]).collect()
 }
 
+/// A face of the part as it lies now, to put up for machining.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Face {
+    Top,
+    Bottom,
+    Front,
+    Back,
+    Left,
+    Right,
+}
+
+impl Face {
+    /// Its name, as in "the left side up".
+    pub fn name(self) -> &'static str {
+        match self {
+            Face::Top => "top",
+            Face::Bottom => "bottom",
+            Face::Front => "front",
+            Face::Back => "back",
+            Face::Left => "left side",
+            Face::Right => "right side",
+        }
+    }
+
+    /// The face up along `axis` (0 X, 1 Y, 2 Z), on its plus side or its minus side.
+    fn of(axis: usize, plus: bool) -> Face {
+        [[Face::Left, Face::Right], [Face::Front, Face::Back], [Face::Bottom, Face::Top]][axis][usize::from(plus)]
+    }
+
+    /// The quarter or half turn, about X or Y, that brings this face up: (axis, degrees).
+    pub fn turn(self) -> Option<(usize, f64)> {
+        match self {
+            Face::Top => None,
+            Face::Bottom => Some((0, 180.0)),
+            Face::Front => Some((0, -90.0)),
+            Face::Back => Some((0, 90.0)),
+            Face::Left => Some((1, 90.0)),
+            Face::Right => Some((1, -90.0)),
+        }
+    }
+}
+
+/// How the part looks along one axis, from both ends: what a cutter can't reach from each, or
+/// from both, and how flat each end is to sit on.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AxisView {
+    /// mm³ out of a cutter's reach working from the plus end only, the minus end only, and both.
+    pub hidden_plus: f64,
+    pub hidden_minus: f64,
+    pub hidden_both: f64,
+    /// Share of the part's outline lying flat on the plus end and on the minus end.
+    pub flat_plus: f64,
+    pub flat_minus: f64,
+    /// Openings right through the part along this axis, closed round by the part: (equivalent
+    /// diameter mm, centre in the part's frame).
+    pub openings: Vec<(f64, [f64; 3])>,
+}
+
+/// The part looked at along X, Y and Z, for which face to put up first.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Views {
+    pub volume: f64,
+    pub axes: [AxisView; 3],
+}
+
+/// Looks along each axis at the part: from each end, what a 3-axis cutter can't reach (under
+/// overhangs), how flat that end is, and the openings right through it.
+pub fn views(part: &[Tri]) -> Option<Views> {
+    let (lo, hi) = part.iter().flatten().fold(None, |b: Option<([f64; 3], [f64; 3])>, p| {
+        let (mut l, mut h) = b.unwrap_or((*p, *p));
+        (0..3).for_each(|k| (l[k], h[k]) = (l[k].min(p[k]), h[k].max(p[k])));
+        Some((l, h))
+    })?;
+    let volume = part.iter().map(|[a, b, c]| a[0] * (b[1] * c[2] - b[2] * c[1]) - a[1] * (b[0] * c[2] - b[2] * c[0]) + a[2] * (b[0] * c[1] - b[1] * c[0])).sum::<f64>().abs() / 6.0;
+    let res = ((0..3).map(|k| hi[k] - lo[k]).fold(0.0, f64::max) / 160.0).max(0.05);
+    let axis = |k: usize| -> AxisView {
+        // turned so axis k points up: a cyclic swap of the coordinates
+        let (u, v) = ((k + 1) % 3, (k + 2) % 3);
+        let up: Vec<Tri> = part.iter().map(|t| t.map(|p| [p[u], p[v], p[k]])).collect();
+        let down: Vec<Tri> = part.iter().map(|t| t.map(|p| [p[u], p[v], -p[k]])).collect();
+        let (l2, h2) = ([lo[u] - res, lo[v] - res], [hi[u] + res, hi[v] + res]);
+        let top = Heightmap::of(&up, l2, h2, res, f64::NEG_INFINITY);
+        let under = Heightmap::of(&down, l2, h2, res, f64::NEG_INFINITY);
+        let (zmin, zmax, a) = (lo[k], hi[k], res * res);
+        let (mut plus, mut minus, mut both, mut fp, mut fm, mut n) = (0.0, 0.0, 0.0, 0usize, 0usize, 0usize);
+        for (t, b) in top.h.iter().zip(&under.h) {
+            if *t == f64::NEG_INFINITY {
+                continue;
+            }
+            let b = -b;
+            n += 1;
+            plus += (t - zmin) * a;
+            minus += (zmax - b) * a;
+            both += (t - b) * a;
+            fp += usize::from(*t >= zmax - 0.2);
+            fm += usize::from(b <= zmin + 0.2);
+        }
+        // openings: empty cells the outside can't reach without crossing the part
+        let (nx, ny) = (top.nx, top.ny);
+        let empty = |i: usize, j: usize| top.h[j * nx + i] == f64::NEG_INFINITY;
+        let mut seen = vec![false; nx * ny];
+        let fill = |start: (usize, usize), seen: &mut Vec<bool>| -> (Vec<(usize, usize)>, bool) {
+            let (mut cells, mut stack, mut open) = (Vec::new(), vec![start], false);
+            seen[start.1 * nx + start.0] = true;
+            while let Some((i, j)) = stack.pop() {
+                cells.push((i, j));
+                open |= i == 0 || j == 0 || i + 1 == nx || j + 1 == ny;
+                for (di, dj) in [(-1i64, 0i64), (1, 0), (0, -1), (0, 1)] {
+                    let (x, y) = (i as i64 + di, j as i64 + dj);
+                    if x < 0 || y < 0 || x >= nx as i64 || y >= ny as i64 {
+                        continue;
+                    }
+                    let (x, y) = (x as usize, y as usize);
+                    if empty(x, y) && !seen[y * nx + x] {
+                        seen[y * nx + x] = true;
+                        stack.push((x, y));
+                    }
+                }
+            }
+            (cells, open)
+        };
+        let mut openings = Vec::new();
+        for j in 0..ny {
+            for i in 0..nx {
+                if !empty(i, j) || seen[j * nx + i] {
+                    continue;
+                }
+                let (cells, open) = fill((i, j), &mut seen);
+                if open || cells.len() < 3 {
+                    continue;
+                }
+                let area = cells.len() as f64 * a;
+                let (cu, cv) = cells.iter().fold((0.0, 0.0), |(x, y), &(i, j)| (x + i as f64, y + j as f64));
+                let c = [l2[0] + res * cu / cells.len() as f64, l2[1] + res * cv / cells.len() as f64];
+                let mut at = [0.0; 3];
+                (at[u], at[v], at[k]) = (c[0], c[1], (zmin + zmax) / 2.0);
+                openings.push((2.0 * (area / std::f64::consts::PI).sqrt(), at));
+            }
+        }
+        let share = |f: usize| f as f64 / n.max(1) as f64;
+        AxisView { hidden_plus: (plus - volume).max(0.0), hidden_minus: (minus - volume).max(0.0), hidden_both: (both - volume).max(0.0), flat_plus: share(fp), flat_minus: share(fm), openings }
+    };
+    Some(Views { volume, axes: [axis(0), axis(1), axis(2)] })
+}
+
+/// What to put up first, and why: a face to turn up (none to leave it as it is), the reason,
+/// and whether to go two-sided.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Advice {
+    pub face: Option<Face>,
+    pub why: String,
+    pub two_sided: Option<bool>,
+}
+
+/// Which way up to machine the part, from how it looks along each axis, in order of what
+/// matters most: openings running sideways, which no cutter reaches from the top, go first
+/// with their side up while the stock is still a block; then, two-sided, the flatter end
+/// first, so it sits flat while the other end's detail is cut; one-sided, the face the cutter
+/// reaches the most of from. Empty: it is fine as it lies.
+pub fn advise(v: &Views, two_sided: bool) -> Vec<Advice> {
+    let mut out = Vec::new();
+    for k in [0, 1] {
+        let a = &v.axes[k];
+        let big: Vec<&(f64, [f64; 3])> = a.openings.iter().filter(|o| o.0 >= 0.8).collect();
+        if let Some(o) = big.first() {
+            // up the end whose other end is flatter to sit on
+            let face = Face::of(k, a.flat_minus >= a.flat_plus);
+            let runs = if k == 0 { "left to right" } else { "front to back" };
+            let n = if big.len() > 1 { format!("{} openings run", big.len()) } else { format!("A {:.1} mm opening runs", o.0) };
+            out.push(Advice {
+                face: Some(face),
+                why: format!(
+                    "{n} {runs} through the part: no cutter reaches {} from the top. Cut {} first with the {} up, as a job of its own while the stock is still a block, then reset the part and do the rest from the top.",
+                    if big.len() > 1 { "them" } else { "it" },
+                    if big.len() > 1 { "them" } else { "it" },
+                    face.name()
+                ),
+                two_sided: None,
+            });
+        }
+    }
+    out.extend(sides(v, two_sided));
+    out
+}
+
+/// Which way up for the top-down work: see [`advise`].
+fn sides(v: &Views, two_sided: bool) -> Option<Advice> {
+    let cc = |mm3: f64| mm3 / 1000.0;
+    // what is too small to matter: some of the heightmap's own error
+    let tol = (0.03 * v.volume).max(20.0);
+    let z = &v.axes[2];
+    if two_sided {
+        let best = (0..3).min_by(|&a, &b| v.axes[a].hidden_both.total_cmp(&v.axes[b].hidden_both)).unwrap_or(2);
+        if best != 2 && v.axes[best].hidden_both + tol < z.hidden_both {
+            let a = &v.axes[best];
+            let face = Face::of(best, a.flat_plus >= a.flat_minus);
+            return Some(Advice {
+                face: Some(face),
+                why: format!("Two-sided with the {} up, the cutters reach {:.1} cm³ more of the part than top and bottom.", face.name(), cc(z.hidden_both - a.hidden_both)),
+                two_sided: None,
+            });
+        }
+        if z.flat_minus > z.flat_plus + 0.15 {
+            return Some(Advice {
+                face: Some(Face::Bottom),
+                why: "Start on the bottom: it is flatter, so after side A the part sits flat on it while side B cuts the top's detail.".into(),
+                two_sided: None,
+            });
+        }
+        return None;
+    }
+    let faces = [(0, true), (0, false), (1, true), (1, false), (2, true), (2, false)];
+    let hidden = |(k, plus): (usize, bool)| if plus { v.axes[k].hidden_plus } else { v.axes[k].hidden_minus };
+    let down_flat = |(k, plus): (usize, bool)| if plus { v.axes[k].flat_minus } else { v.axes[k].flat_plus };
+    let least = faces.iter().map(|&f| hidden(f)).fold(f64::MAX, f64::min);
+    // of the faces leaving about the least, the one with the flattest face down to sit on
+    let pick = faces.iter().copied().filter(|&f| hidden(f) <= least + tol).max_by(|&a, &b| down_flat(a).total_cmp(&down_flat(b)).then((a == (2, true)).cmp(&(b == (2, true)))))?;
+    let from_top = hidden((2, true));
+    let face = Face::of(pick.0, pick.1);
+    let both = v.axes.iter().map(|a| a.hidden_both).fold(f64::MAX, f64::min);
+    if least > tol && both + tol < least {
+        return Some(Advice { face: None, why: format!("From one side the cutters can't reach {:.1} cm³ of the part; from two sides only {:.1} cm³. Choose Top, then bottom.", cc(least), cc(both)), two_sided: Some(true) });
+    }
+    if face != Face::Top && hidden(pick) + tol < from_top {
+        return Some(Advice { face: Some(face), why: format!("Put the {} up: from there the cutters reach all but {:.1} cm³ of the part, against {:.1} cm³ from the top.", face.name(), cc(hidden(pick)), cc(from_top)), two_sided: None });
+    }
+    None
+}
+
 /// Holding tabs for a part cut free at `setup.floor`, as boxes for the planner to leave standing.
 /// Sized to the part: width a 40th of its outline (3-10 mm), height a quarter of its cut depth
 /// (1-3 mm); one per side through the part's middle, two on sides over 80 mm. Each reaches from
@@ -1678,5 +1907,30 @@ pub(crate) mod tests {
         assert!(shape(&part).sloped < 0.01);
         let wedge = vec![[[0.0, 0.0, 0.0], [10.0, 0.0, 5.0], [10.0, 10.0, 5.0]]];
         assert!(shape(&wedge).sloped > 0.99);
+    }
+
+    /// A plate with a block on it is fine top up on one side; on two, the flat bottom goes
+    /// first. A square tube along X has an opening that way: its side goes up first.
+    #[test]
+    fn advises_which_way_up() {
+        let mut part = box_tris([0.0, 0.0, -12.0], [40.0, 30.0, -8.0]);
+        part.extend(box_tris([15.0, 10.0, -8.0], [25.0, 20.0, 0.0]));
+        let v = views(&part).unwrap();
+        assert!((v.volume - (40.0 * 30.0 * 4.0 + 10.0 * 10.0 * 8.0)).abs() < 1.0, "volume {}", v.volume);
+        assert!(advise(&v, false).is_empty(), "{:?}", advise(&v, false));
+        let two = advise(&v, true);
+        assert_eq!(two.len(), 1);
+        assert_eq!(two[0].face, Some(Face::Bottom));
+        // a tube 20 mm long in X, 10 x 10 outside with walls 2 thick: open along X
+        let mut tube = box_tris([0.0, 0.0, -10.0], [20.0, 10.0, -8.0]);
+        tube.extend(box_tris([0.0, 0.0, -2.0], [20.0, 10.0, 0.0]));
+        tube.extend(box_tris([0.0, 0.0, -8.0], [20.0, 2.0, -2.0]));
+        tube.extend(box_tris([0.0, 8.0, -8.0], [20.0, 10.0, -2.0]));
+        let v = views(&tube).unwrap();
+        assert_eq!(v.axes[0].openings.len(), 1);
+        assert!((v.axes[0].openings[0].0 - 2.0 * (36.0 / std::f64::consts::PI).sqrt()).abs() < 0.5);
+        let a = advise(&v, false);
+        assert!(matches!(a[0].face, Some(Face::Left | Face::Right)), "{a:?}");
+        assert!(a[0].why.contains("left to right"));
     }
 }

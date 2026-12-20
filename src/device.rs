@@ -714,7 +714,7 @@ impl App {
                 let (tool, g) = &s.split[self.next_program];
                 let n = self.next_program + 1;
                 if s.flip_at == Some(self.next_program) {
-                    ui.colored_label(theme::warn(), format!("Turn the part over front to back, zero X/Y on the front-left corner and Z on top; put in {tool}."));
+                    ui.colored_label(theme::warn(), format!("Side B: turn the part over front to back, then re-zero (index) X/Y on the front-left corner and Z on the new top; put in {tool}."));
                 } else if n > 1 {
                     ui.colored_label(theme::warn(), format!("Tool change: put in {tool}, then zero Z."));
                 } else {
