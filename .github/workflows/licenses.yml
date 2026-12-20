@@ -33,6 +33,7 @@ jobs:
         with:
           shared-key: licenses
           cache-all-crates: true
+          cache-on-failure: true
 
       # Dependabot's security PRs can't regenerate the notices file: for them only a stale file is let through.
       - name: Check licenses and THIRD_PARTY_NOTICES.txt

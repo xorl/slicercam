@@ -50,7 +50,13 @@ def run(cmd, cwd=ROOT):
 
 def read(path):
     with open(path, encoding="utf-8", errors="replace") as f:
-        return f.read().replace("\r\n", "\n").strip("\n") + "\n"
+        text = f.read()
+    # A git symlink (SolidCraft's crates link to ../../LICENSE) checked out on Windows without symlink support is
+    # a small file holding the target path: follow it, so the output matches Linux and macOS.
+    target = os.path.normpath(os.path.join(os.path.dirname(path), text.strip()))
+    if len(text) < 256 and "\n" not in text.strip() and text.strip() and os.path.isfile(target):
+        return read(target)
+    return text.replace("\r\n", "\n").strip("\n") + "\n"
 
 
 def allowed(expr):
