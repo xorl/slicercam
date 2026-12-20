@@ -188,5 +188,5 @@ jobs:
           shopt -s nullglob
           files=(target/packages/*.dmg target/packages/*-setup.exe target/packages/*.msi)
           (( ${#files[@]} )) || { echo "::error::no installers in target/packages"; ls -la target/packages; exit 1; }
-          if [[ $RUNNER_OS == Windows ]]; then files+=(THIRD_PARTY_NOTICES.txt); fi
+          if [[ $RUNNER_OS == Windows ]]; then files+=(THIRD_PARTY_NOTICES.txt LICENSE-MIT LICENSE-APACHE); fi
           gh release upload "${{ needs.draft.outputs.tag }}" "${files[@]}" --clobber

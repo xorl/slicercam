@@ -42,7 +42,7 @@ description = "CNC CAM for GRBL and FluidNC, laid out like a 3D-printer slicer"
 before-packaging-command = "cargo build --release"
 out-dir = "target/packages"
 icons = ["packaging/icons/32x32.png", "packaging/icons/128x128.png", "packaging/icons/128x128@2x.png", "packaging/icons/icon.icns", "packaging/icons/icon.ico"]
-resources = ["THIRD_PARTY_NOTICES.txt"]
+resources = ["THIRD_PARTY_NOTICES.txt", "LICENSE-MIT", "LICENSE-APACHE"]
 external-binaries = ["binaries/ffmpeg"]
 
 [package.metadata.packager.macos]
