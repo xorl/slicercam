@@ -8,6 +8,7 @@
 # NSIS/WiX tools (Windows), and the ffmpeg builds. GitHub deletes caches unused for 7 days, and a run can only
 # restore caches from its own branch/tag or the default branch. That's why this runs from "Run workflow" on main
 # and not on tag push: a brand-new tag would never see the previous release's cache.
+# warm-cache.yml restores them weekly, so they survive weeks without a release.
 #
 # Release: bump "version" in Cargo.toml, commit and push to main, then Actions → release → Run workflow.
 # The draft release gets the tag vX.Y.Z, created when you publish it.

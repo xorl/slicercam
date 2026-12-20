@@ -1,0 +1,69 @@
+# Keeps the release workflow's caches from expiring. GitHub deletes a cache nobody has restored for 7 days, so a
+# release after a quiet week or two would rebuild everything (SolidCraft, wgpu and the ffmpeg builds) from scratch.
+#
+# Once a week, on main (whose caches every branch and the release run can use), this restores the same caches the
+# release workflow uses, under the same keys, which resets their 7-day clock:
+#   - the Rust build: a real `cargo build --release`, so a new stable Rust or a dependency bump since the last
+#     release is compiled now and saved, and the next release starts warm instead of half cold
+#   - both ffmpeg builds and cargo-packager's NSIS/WiX tools: restored only, nothing is rebuilt
+# If one of them isn't cached yet, this does nothing about it: the next release builds and saves it.
+#
+# Public repo: standard runners are free. (On a private repo the macOS job would cost 10x minutes.)
+name: warm cache
+
+on:
+  schedule:
+    - cron: '17 6 * * 1' # Mondays, 06:17 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: warm-cache
+  cancel-in-progress: true
+
+jobs:
+  ffmpeg-windows:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/cache/restore@v6
+        with:
+          path: binaries
+          key: ffmpeg-x86_64-pc-windows-msvc-${{ hashFiles('scripts/ffmpeg.env', 'scripts/build-ffmpeg.sh') }}
+          enableCrossOsArchive: true
+
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      # Must match release.yml's rust-cache settings exactly, or this warms a different cache.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release
+          cache-all-crates: true
+          cache-on-failure: true
+
+      - run: cargo build --release
+
+      - if: runner.os == 'Windows'
+        uses: actions/cache/restore@v6
+        with:
+          path: ~\AppData\Local\.cargo-packager
+          key: cargo-packager-tools-${{ runner.os }}-v1
+
+      - if: runner.os == 'macOS'
+        uses: actions/cache/restore@v6
+        with:
+          path: binaries
+          key: ffmpeg-aarch64-apple-darwin-${{ hashFiles('scripts/ffmpeg.env', 'scripts/build-ffmpeg.sh') }}
