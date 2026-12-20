@@ -282,6 +282,8 @@ impl GState {
 pub struct GWatch {
     pub state: Arc<Mutex<GState>>,
     stop: Arc<std::sync::atomic::AtomicBool>,
+    /// Socket.IO messages for the watch to send, e.g. job controls.
+    out: std::sync::mpsc::Sender<String>,
 }
 
 impl Drop for GWatch {
@@ -296,15 +298,27 @@ impl GWatch {
         let state = Arc::new(Mutex::new(GState { workflow: "idle".into(), ..Default::default() }));
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (st, sp) = (state.clone(), stop.clone());
+        let (out, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let r = gsender_watch(&host, &st, &sp);
+            let r = gsender_watch(&host, &st, &sp, &rx);
             let mut g = st.lock().unwrap();
             g.connected = false;
             if let Err(e) = r {
                 g.error = Some(e);
             }
         });
-        GWatch { state, stop }
+        GWatch { state, stop, out }
+    }
+
+    /// Runs one of gSender's job commands on its machine: gcode:pause (feed hold),
+    /// gcode:resume, or gcode:stop (ends the job, as gSender's own Stop does).
+    pub fn job(&self, cmd: &str) {
+        let Some(port) = self.state().port else { return };
+        let mut ev = serde_json::json!(["command", port, cmd]);
+        if cmd == "gcode:stop" {
+            ev.as_array_mut().unwrap().push(serde_json::json!({ "force": true }));
+        }
+        let _ = self.out.send(format!("42{ev}"));
     }
 
     pub fn state(&self) -> GState {
@@ -312,7 +326,7 @@ impl GWatch {
     }
 }
 
-fn gsender_watch(host: &str, state: &Mutex<GState>, stop: &std::sync::atomic::AtomicBool) -> Result<(), String> {
+fn gsender_watch(host: &str, state: &Mutex<GState>, stop: &std::sync::atomic::AtomicBool, out: &std::sync::mpsc::Receiver<String>) -> Result<(), String> {
     use std::net::ToSocketAddrs;
     let addr = host.to_socket_addrs().map_err(|e| format!("{host}: {e}"))?.next().ok_or(format!("{host}: no address"))?;
     let mut s = std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(3)).map_err(|e| format!("gSender at {host}: {e}"))?;
@@ -333,6 +347,9 @@ fn gsender_watch(host: &str, state: &Mutex<GState>, stop: &std::sync::atomic::At
     let mut buf: Vec<u8> = Vec::new();
     let mut text: Vec<u8> = Vec::new(); // a message arriving in pieces
     while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+        while let Ok(m) = out.try_recv() {
+            ws_send(&mut s, 0x1, m.as_bytes())?;
+        }
         let mut chunk = [0u8; 8192];
         match s.read(&mut chunk) {
             Ok(0) => return Err("gSender closed the connection".into()),
@@ -535,6 +552,7 @@ mod tests {
             send(&mut s, r#"42["controller:state","Grbl",{"status":{"activeState":"Run"}}]"#);
             send(&mut s, "2");
             assert_eq!(recv(&mut s), "3");
+            assert_eq!(recv(&mut s), r#"42["command","/dev/cu.usb1","gcode:stop",{"force":true}]"#);
             go_idle.recv().unwrap();
             send(&mut s, r#"42["workflow:state","idle"]"#);
             send(&mut s, r#"42["controller:state","Grbl",{"status":{"activeState":"Idle"}}]"#);
@@ -552,6 +570,7 @@ mod tests {
         let g = w.state();
         assert_eq!((g.port.as_deref(), g.workflow.as_str()), (Some("/dev/cu.usb1"), "running"));
         assert!(!g.idle(), "a job is running: no sending");
+        w.job("gcode:stop");
         go_idle_tx.send(()).unwrap();
         until(&|g| g.idle());
         fake.join().unwrap();

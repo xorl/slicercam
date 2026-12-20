@@ -207,17 +207,23 @@ pub struct Progress {
     pub what: String,
     pub base: f32,
     pub span: f32,
+    /// Set to stop: planning ends with an error at its next step.
+    pub stop: bool,
 }
 pub type Tracker = std::sync::Arc<std::sync::Mutex<Progress>>;
 
 impl Setup {
-    fn tell(&self, frac: f64, what: impl FnOnce() -> String) {
+    fn tell(&self, frac: f64, what: impl FnOnce() -> String) -> Result<(), String> {
         if let Some(t) = &self.progress
             && let Ok(mut p) = t.lock()
         {
+            if p.stop {
+                return Err("calculating stopped".into());
+            }
             p.done = p.base + frac.clamp(0.0, 1.0) as f32 * p.span;
             p.what = what();
         }
+        Ok(())
     }
 }
 
@@ -692,7 +698,7 @@ pub fn plan(part: &[Tri], avoid: &[Tri], setup: &Setup, passes: &[Pass]) -> Resu
             return Err(format!("{} does not cut at its centre and has no ramp angle (0-90°) to enter material with", p.tool_name));
         }
     }
-    setup.tell(0.0, || "Mapping the part and what holds it".into());
+    setup.tell(0.0, || "Mapping the part and what holds it".into())?;
     let (lo, hi) = grid(setup.stock, passes.iter().map(|p| p.d).fold(0.0, f64::max), res);
     let part_at = |floor: f64| {
         if setup.to_surface { Heightmap::of_surface(part, lo, hi, res, floor) } else { Heightmap::of(part, lo, hi, res, floor) }
@@ -729,7 +735,7 @@ pub fn plan(part: &[Tri], avoid: &[Tri], setup: &Setup, passes: &[Pass]) -> Resu
     // ponytail: each pass weighs the same on the bar; weigh by area x depth if it lies too much
     let of = passes.len().max(1) as f64;
     for (n, p) in passes.iter().enumerate() {
-        setup.tell(n as f64 / of, || format!("{}: {}", p.tool_name, crate::op_label(p.op)));
+        setup.tell(n as f64 / of, || format!("{}: {}", p.tool_name, crate::op_label(p.op)))?;
         let cutter = match (p.tool, p.angle) {
             (ToolKind::Chamfer, Some(a)) => Cutter::vee(p.d, a, p.tip_d, res),
             _ => Cutter::new(p.tool, p.d, res),
@@ -756,7 +762,7 @@ pub fn plan(part: &[Tri], avoid: &[Tri], setup: &Setup, passes: &[Pass]) -> Resu
                     let mut z = 0.0;
                     while z > bottom + 1e-9 {
                         z = (z - p.step_down).max(bottom);
-                        setup.tell((n as f64 + z / bottom.min(-1e-9)) / of, || format!("{}: {} at Z {z:.2}", p.tool_name, crate::op_label(p.op)));
+                        setup.tell((n as f64 + z / bottom.min(-1e-9)) / of, || format!("{}: {} at Z {z:.2}", p.tool_name, crate::op_label(p.op)))?;
                         // Runs: where the tool fits at this depth and stock is still there.
                         let mut runs: Vec<(usize, [f64; 3], [f64; 3])> = Vec::new();
                         for (r, &y) in ys.iter().enumerate() {
@@ -1070,7 +1076,7 @@ pub fn plan(part: &[Tri], avoid: &[Tri], setup: &Setup, passes: &[Pass]) -> Resu
             }
         }
     }
-    setup.tell(1.0, || "Writing G-code".into());
+    setup.tell(1.0, || "Writing G-code".into())?;
     Ok(Plan { moves: path.moves, warnings })
 }
 
@@ -1600,6 +1606,12 @@ pub(crate) mod tests {
 
         let twice = plan(&tris, &[], &setup, &[rough.clone(), rough.clone()]).unwrap().moves;
         assert!(!twice.iter().any(|m| m.pass == 1 && !m.rapid && m.p[2] < -1e-6), "second pass recut cleared stock");
+
+        // stopping ends it with an error
+        let t = Tracker::default();
+        t.lock().unwrap().stop = true;
+        let stopped = Setup { progress: Some(t), ..setup.clone() };
+        assert!(plan(&tris, &[], &stopped, std::slice::from_ref(&rough)).is_err());
 
         // a finish only rides where material is: sink the block 1 mm under the stock top
         let sunk = box_tris([lo, lo, bot], [hi, hi, top - 1.0]);
