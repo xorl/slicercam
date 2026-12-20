@@ -41,7 +41,7 @@ jobs:
       matrix:
         os: [macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+    timeout-minutes: 90 # a cold Rust build can take over 45 min
     steps:
       - uses: actions/checkout@v7
 
@@ -50,6 +50,9 @@ jobs:
       # Must match release.yml's rust-cache settings exactly, or this warms a different cache.
       - uses: Swatinem/rust-cache@v2
         with:
+          # v1: the v0 caches were saved by builds that hit the time limit half-way; rust-cache never re-saves an
+          # exact match, so every later run restored the same half-built cache. Bump this if that happens again.
+          prefix-key: v1-rust
           shared-key: release
           cache-all-crates: true
           cache-on-failure: true
