@@ -1275,43 +1275,6 @@ mod tests {
         assert!(on_top, "finish never rode the block's top");
     }
 
-    /// With the stock round the part kept, roughing cuts only a slot round it, about 1.5 tools
-    /// wide, down to the floor; the rest of the stock is left standing for the vise.
-    #[test]
-    fn keeping_the_outside_cuts_only_a_slot() {
-        let (lo, hi) = (30.0, 50.0);
-        let part = box_tris([lo, lo, -6.0], [hi, hi, 0.0]);
-        let mut setup = Setup { stock: [80.0, 80.0, 6.0], floor: -6.0, safe_z: 5.0, res: 0.2, ..Default::default() };
-        let p = pass(OpKind::Rough, 3.175, 1.27, 0.0);
-        let all = plan(&part, &[], &setup, std::slice::from_ref(&p)).unwrap().moves;
-        setup.keep_outside = true;
-        let slot = plan(&part, &[], &setup, std::slice::from_ref(&p)).unwrap().moves;
-        let out = |m: &Move| {
-            let dx = (lo - m.p[0]).max(m.p[0] - hi).max(0.0);
-            let dy = (lo - m.p[1]).max(m.p[1] - hi).max(0.0);
-            (dx * dx + dy * dy).sqrt()
-        };
-        // the tool's centre never goes further out than a tool diameter: the slot is 1.5 wide
-        for m in slot.iter().filter(|m| !m.rapid && m.p[2] < -1e-6) {
-            assert!(out(m) <= p.d + 2.0 * setup.res + 1e-9, "cut out in the stock at {:?}", m.p);
-        }
-        assert!(slot.iter().any(|m| !m.rapid && m.p[2] < -5.9 && out(m) > 0.0), "the slot does not reach the floor");
-        assert!(all.iter().any(|m| !m.rapid && out(m) > 10.0), "without it, the stock is cleared");
-        assert!(slot.len() < all.len() / 2, "slot {} moves, clearing {}", slot.len(), all.len());
-    }
-
-    /// Tabs left to their defaults: one every 40 mm or so, at least two a side.
-    #[test]
-    fn tabs_default_to_two_a_side_or_more() {
-        let part = box_tris([10.0, 10.0, -10.0], [98.0, 121.0, 0.0]);
-        let setup = Setup { stock: [108.0, 131.0, 10.0], floor: -10.0, safe_z: 5.0, res: 0.2, ..Default::default() };
-        let t = tabs(&part, &setup, 3.175, &TabOpts::default());
-        // 88 mm sides get 2, 111 mm sides 3: 10 tabs, each a box of 12 triangles
-        assert_eq!(t.len() / 12, 10);
-        let small = box_tris([10.0, 10.0, -10.0], [30.0, 30.0, 0.0]);
-        assert_eq!(tabs(&small, &setup, 3.175, &TabOpts::default()).len() / 12, 8);
-    }
-
     /// A jaw along the stock's front, its top 2 mm below the stock top: no move may bring the
     /// tool over it below its top.
     #[test]
@@ -1388,6 +1351,43 @@ mod tests {
             let off = (dx * dx + dy * dy).sqrt();
             assert!(off > 3.0 - 0.3 && off < 3.0 + 0.5, "{:?} is {off} from the wall", m.p);
         }
+    }
+
+    /// With the stock round the part kept, roughing cuts only a slot round it, about 1.5 tools
+    /// wide, down to the floor; the rest of the stock is left standing for the vise.
+    #[test]
+    fn keeping_the_outside_cuts_only_a_slot() {
+        let (lo, hi) = (30.0, 50.0);
+        let part = box_tris([lo, lo, -6.0], [hi, hi, 0.0]);
+        let mut setup = Setup { stock: [80.0, 80.0, 6.0], floor: -6.0, safe_z: 5.0, res: 0.2, ..Default::default() };
+        let p = pass(OpKind::Rough, 3.175, 1.27, 0.0);
+        let all = plan(&part, &[], &setup, std::slice::from_ref(&p)).unwrap().moves;
+        setup.keep_outside = true;
+        let slot = plan(&part, &[], &setup, std::slice::from_ref(&p)).unwrap().moves;
+        let out = |m: &Move| {
+            let dx = (lo - m.p[0]).max(m.p[0] - hi).max(0.0);
+            let dy = (lo - m.p[1]).max(m.p[1] - hi).max(0.0);
+            (dx * dx + dy * dy).sqrt()
+        };
+        // the tool's centre never goes further out than a tool diameter: the slot is 1.5 wide
+        for m in slot.iter().filter(|m| !m.rapid && m.p[2] < -1e-6) {
+            assert!(out(m) <= p.d + 2.0 * setup.res + 1e-9, "cut out in the stock at {:?}", m.p);
+        }
+        assert!(slot.iter().any(|m| !m.rapid && m.p[2] < -5.9 && out(m) > 0.0), "the slot does not reach the floor");
+        assert!(all.iter().any(|m| !m.rapid && out(m) > 10.0), "without it, the stock is cleared");
+        assert!(slot.len() < all.len() / 2, "slot {} moves, clearing {}", slot.len(), all.len());
+    }
+
+    /// Tabs left to their defaults: one every 40 mm or so, at least two a side.
+    #[test]
+    fn tabs_default_to_two_a_side_or_more() {
+        let part = box_tris([10.0, 10.0, -10.0], [98.0, 121.0, 0.0]);
+        let setup = Setup { stock: [108.0, 131.0, 10.0], floor: -10.0, safe_z: 5.0, res: 0.2, ..Default::default() };
+        let t = tabs(&part, &setup, 3.175, &TabOpts::default());
+        // 88 mm sides get 2, 111 mm sides 3: 10 tabs, each a box of 12 triangles
+        assert_eq!(t.len() / 12, 10);
+        let small = box_tris([10.0, 10.0, -10.0], [30.0, 30.0, 0.0]);
+        assert_eq!(tabs(&small, &setup, 3.175, &TabOpts::default()).len() / 12, 8);
     }
 
     /// A part cut free keeps its tabs (one a side here) bridging it to the stock, at the floor.
