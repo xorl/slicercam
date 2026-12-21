@@ -264,6 +264,9 @@ impl App {
 
     fn connect(&mut self) {
         let m = self.machine().clone();
+        if let Some(other) = self.machine_taken() {
+            return self.error = Some(format!("{} is already connected for the job {other}: one machine runs one job at a time. Pick another machine for this job, or disconnect it there", m.name));
+        }
         let target = if m.conn == Conn::Wifi { Target::Tcp(m.host.clone()) } else { Target::Serial { port: m.port.clone(), baud: m.baud } };
         match Link::open(&target, m.rx_buffer) {
             Ok(l) => {
@@ -300,7 +303,9 @@ impl App {
             }
         });
         if self.machines.len() > 1 && !connected && ui.small_button(format!("Delete {}", self.machine().name)).clicked() {
+            let names: Vec<String> = self.machines.iter().map(|m| m.name.clone()).collect();
             let gone = self.machines.remove(self.current);
+            self.reindex_jobs(&names);
             let _ = crate::tools::delete(&gone.name);
             self.current = 0;
             self.saved = serde_json::to_vec(self.machine()).unwrap_or_default();
@@ -413,7 +418,10 @@ impl App {
         match &g {
             None => {
                 if theme::primary(ui, !m.host.trim().is_empty(), "Connect to gSender").clicked() {
-                    self.gwatch = Some(sender::GWatch::start(m.host.trim()));
+                    match self.machine_taken() {
+                        Some(other) => self.error = Some(format!("{} is already connected for the job {other}: one machine runs one job at a time", m.name)),
+                        None => self.gwatch = Some(sender::GWatch::start(m.host.trim())),
+                    }
                 }
             }
             Some(g) => {

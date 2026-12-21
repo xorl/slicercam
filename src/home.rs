@@ -53,9 +53,13 @@ impl App {
             });
         });
         ui.add_space(14.0);
-        // a job auto-saved before it had a file of its own, from a session that ended
-        let recovery = crate::recovery_file();
-        if self.model.is_none() && recovery.exists() {
+        // jobs auto-saved before they had files of their own, from a session that ended: any
+        // no tab is using
+        let open: Vec<std::path::PathBuf> = self.jobs.iter().flatten().filter(|j| j.model.is_some() || j.loading.is_some()).map(|j| j.recovery.clone()).collect();
+        let mine = self.model.is_some() || self.loading.is_some();
+        let own = self.recovery.clone();
+        let left: Vec<std::path::PathBuf> = crate::recovery_files().into_iter().filter(|p| !open.contains(p) && !(mine && *p == own)).collect();
+        for recovery in left {
             let when = std::fs::metadata(&recovery).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).map(ago);
             egui::Frame::new().fill(theme::accent_soft()).stroke(Stroke::new(1.0, theme::accent())).corner_radius(10.0).inner_margin(12.0).show(ui, |ui| {
                 ui.set_width(ui.available_width());
@@ -69,7 +73,7 @@ impl App {
                             let _ = std::fs::remove_file(&recovery);
                         }
                         if theme::primary(ui, true, "Recover").clicked() {
-                            self.recover();
+                            self.recover(&recovery);
                         }
                     });
                 });
@@ -180,7 +184,7 @@ impl App {
         if let Some((what, exts)) = pick
             && let Some(path) = rfd::FileDialog::new().add_filter(what, exts).pick_file()
         {
-            self.new_job();
+            self.spare_tab();
             self.open_part(&path);
             if self.model.is_some() {
                 self.tab = Tab::Cam;
