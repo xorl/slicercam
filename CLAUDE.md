@@ -1,6 +1,6 @@
 # SlicerCam
 
-CNC CAM laid out like a 3D-printer slicer (Rust, egui), for GRBL, FluidNC and gSender. One binary: the app, and `slicercam mcp` (an MCP server on stdio used for headless checks).
+CNC CAM laid out like a 3D-printer slicer (Rust, egui), for GRBL, FluidNC, gSender and ncSender. One binary: the app, and `slicercam mcp` (an MCP server on stdio used for headless checks).
 
 ## Where things are
 
@@ -17,8 +17,9 @@ The files are big: grep for the function, then read only that range (`sed -n a,b
 | `src/io.rs` | Model loading (STL; STEP etc. via SolidCraft engine), hole features, `post()` G-code with arc fitting |
 | `src/ops_ui.rs` | Right panel: cutting steps, setups list, which-way-up card |
 | `src/workspace.rs` | Top bar, tool rail, 3D view overlays, status bar |
-| `src/device.rs` | Machine page: connect, jog, run, wizard, camera, gSender |
+| `src/device.rs` | Machine page: connect, jog, run, wizard, camera, gSender, ncSender |
 | `src/sender.rs` | GRBL/FluidNC streaming (own thread per connection), gSender watch |
+| `src/ncsender.rs` | ncSender: WebSocket watch, job upload, start, stop |
 | `src/pathcache.rs` | Toolpaths kept between sessions, keyed by `job_key` |
 | `src/mcp.rs` | MCP tools (`slice` takes `two_sided`, `side_setups`, `ops`, `tabs`...) |
 | others | `home.rs` home screen, `library.rs` materials/tool library window, `settings.rs`, `theme.rs` (colours, painter icons), `view.rs`, `camera.rs`, `space_mouse.rs` |

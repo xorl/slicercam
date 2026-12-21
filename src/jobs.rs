@@ -79,6 +79,7 @@ job_state! {
     setups: Vec<setups::Stage> = Vec::new(),
     auto_notes: Vec<String> = Vec::new(),
     gwatch: Option<sender::GWatch> = None,
+    ncwatch: Option<crate::ncsender::NcWatch> = None,
     autosaved: Option<Vec<u8>> = None,
     autosaved_at: Option<std::time::Instant> = None,
     autosave_failed: bool = false,
@@ -113,7 +114,9 @@ impl App {
         let running = self.link.as_ref().and_then(|l| l.machine.lock().ok().map(|m| m.progress.is_some())).unwrap_or(false);
         if running {
             Busy::Running
-        } else if self.link.is_some() || self.gwatch.is_some() {
+        } else if self.ncwatch.as_ref().is_some_and(|w| w.state().running()) {
+            Busy::Running
+        } else if self.link.is_some() || self.gwatch.is_some() || self.ncwatch.is_some() {
             Busy::Connected
         } else if self.slicing.is_some() || self.loading.is_some() {
             Busy::Working
@@ -175,7 +178,7 @@ impl App {
     /// Another tab's job connected to the machine the job in front would use: its name.
     pub(crate) fn machine_taken(&self) -> Option<String> {
         let name = &self.machine().name;
-        self.jobs.iter().flatten().find(|j| (j.link.is_some() || j.gwatch.is_some()) && self.machines.get(j.current).is_some_and(|m| &m.name == name)).map(|j| job_title(&j.project_path, &j.model_path))
+        self.jobs.iter().flatten().find(|j| (j.link.is_some() || j.gwatch.is_some() || j.ncwatch.is_some()) && self.machines.get(j.current).is_some_and(|m| &m.name == name)).map(|j| job_title(&j.project_path, &j.model_path))
     }
 
     /// After the machine list changed: each tab behind back on its machine by name, from
@@ -191,7 +194,7 @@ impl App {
     /// name in the log.
     pub(crate) fn tabs_behind(&mut self, ctx: &egui::Context) {
         for i in 0..self.jobs.len() {
-            let wants = self.jobs[i].as_ref().is_some_and(|j| j.slicing.is_some() || j.loading.is_some() || j.link.is_some() || j.gwatch.is_some());
+            let wants = self.jobs[i].as_ref().is_some_and(|j| j.slicing.is_some() || j.loading.is_some() || j.link.is_some() || j.gwatch.is_some() || j.ncwatch.is_some());
             if !wants {
                 continue;
             }
@@ -225,6 +228,11 @@ impl App {
         {
             state = if g.connected { g.active.clone() } else { "gSender not connected".into() };
             attention = g.error.is_some();
+        } else if let Some(w) = &self.ncwatch {
+            let g = w.state();
+            state = if g.connected { g.status.clone() } else { "ncSender not connected".into() };
+            lines = g.job.as_ref().filter(|_| g.running()).map(|j| (j.line as usize, j.total as usize));
+            attention = g.error.is_some();
         }
         let low = state.to_lowercase();
         attention |= low.starts_with("alarm") || low.starts_with("door");
@@ -239,7 +247,7 @@ impl App {
             program: (self.next_program, programs),
             hold,
             attention,
-            hold_ok: self.link.is_some(),
+            hold_ok: self.link.is_some() || self.ncwatch.is_some(),
         }
     }
 
@@ -372,6 +380,8 @@ impl App {
             self.with_job(i, |a| {
                 if let Some(l) = &a.link {
                     l.realtime(byte);
+                } else if let Some(w) = &a.ncwatch {
+                    w.realtime(byte);
                 }
             });
         }
@@ -390,7 +400,7 @@ impl App {
         if self.jobs.len() == 1 {
             // the last tab: emptied, not gone
             self.new_job();
-            (self.link, self.gwatch, self.tab) = (None, None, Tab::Home);
+            (self.link, self.gwatch, self.ncwatch, self.tab) = (None, None, None, Tab::Home);
             return;
         }
         if i == self.front {

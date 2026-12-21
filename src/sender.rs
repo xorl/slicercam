@@ -581,7 +581,7 @@ fn engine_io(msg: &str, state: &Mutex<GState>) -> Vec<String> {
 }
 
 /// A whole WebSocket frame at the start of `b`: (fin, opcode, payload, bytes used).
-fn ws_frame(b: &[u8]) -> Option<(bool, u8, Vec<u8>, usize)> {
+pub(crate) fn ws_frame(b: &[u8]) -> Option<(bool, u8, Vec<u8>, usize)> {
     if b.len() < 2 {
         return None;
     }
@@ -606,7 +606,7 @@ fn ws_frame(b: &[u8]) -> Option<(bool, u8, Vec<u8>, usize)> {
 }
 
 /// A client's frame: always masked.
-fn ws_send(s: &mut impl Write, op: u8, payload: &[u8]) -> Result<(), String> {
+pub(crate) fn ws_send(s: &mut impl Write, op: u8, payload: &[u8]) -> Result<(), String> {
     let mask = [0x5c, 0x1a, 0xe3, 0x77];
     let mut f = vec![0x80 | op];
     match payload.len() {
@@ -622,7 +622,7 @@ fn ws_send(s: &mut impl Write, op: u8, payload: &[u8]) -> Result<(), String> {
     }
     f.extend_from_slice(&mask);
     f.extend(payload.iter().enumerate().map(|(i, x)| x ^ mask[i % 4]));
-    s.write_all(&f).map_err(|e| format!("gSender: {e}"))
+    s.write_all(&f).map_err(|e| format!("connection lost: {e}"))
 }
 
 /// One HTTP/1.1 request; the response body on a 2xx.

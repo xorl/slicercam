@@ -12,6 +12,7 @@ mod io;
 mod jobs;
 mod library;
 mod mcp;
+mod ncsender;
 mod pathcache;
 mod ops_ui;
 mod sender;
@@ -1037,6 +1038,8 @@ pub(crate) struct App {
     log: Vec<(f64, Level, String)>,
     /// Watching gSender, on the Device page in gSender mode.
     gwatch: Option<sender::GWatch>,
+    /// Watching ncSender, on the Machine page in ncSender mode.
+    ncwatch: Option<ncsender::NcWatch>,
     log_mode: LogMode,
     started: std::time::Instant,
     /// The job as last written (saved or auto-saved), so auto-save writes only when it changed.
@@ -1162,6 +1165,7 @@ impl Default for App {
             auto_notes: Vec::new(),
             log: Vec::new(),
             gwatch: None,
+            ncwatch: None,
             log_mode: LogMode::Hidden,
             started: std::time::Instant::now(),
             autosaved: None,
@@ -1269,7 +1273,7 @@ impl eframe::App for App {
                 ui.ctx().request_repaint();
             }
         }
-        if self.link.is_some() || self.gwatch.is_some() || self.dev.stream.is_some() || self.dev.busy.is_some() {
+        if self.link.is_some() || self.gwatch.is_some() || self.ncwatch.is_some() || self.dev.stream.is_some() || self.dev.busy.is_some() {
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(80));
         }
         self.poll_alerts();
@@ -1376,6 +1380,11 @@ impl App {
             alerts.append(&mut m.alerts);
         }
         if let Some(w) = &self.gwatch
+            && let Ok(mut g) = w.state.lock()
+        {
+            alerts.append(&mut g.alerts);
+        }
+        if let Some(w) = &self.ncwatch
             && let Ok(mut g) = w.state.lock()
         {
             alerts.append(&mut g.alerts);
