@@ -98,7 +98,7 @@ impl App {
                 ui.separator();
                 let names: Vec<String> = self.machines.iter().map(|m| m.name.clone()).collect();
                 // this job's machine: not while connected to it
-                ui.add_enabled_ui(self.link.is_none() && self.gwatch.is_none(), |ui| {
+                ui.add_enabled_ui(self.link.is_none() && self.gwatch.is_none() && self.ncwatch.is_none(), |ui| {
                     egui::ComboBox::from_id_salt("machine").selected_text(&names[self.current]).width(150.0).show_ui(ui, |ui| {
                         for (i, n) in names.iter().enumerate() {
                             ui.selectable_value(&mut self.current, i, n);

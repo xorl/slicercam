@@ -129,6 +129,13 @@ pub enum Conn {
     Wifi,
     /// gSender's Remote Mode server: jobs are uploaded to it, gSender runs them.
     GSender,
+    /// ncSender's remote-control API: jobs are uploaded to it, ncSender runs them.
+    NcSender,
+}
+
+impl Conn {
+    /// Jobs go through another sender's server rather than straight to the controller.
+    pub fn through_sender(self) -> bool { matches!(self, Conn::GSender | Conn::NcSender) }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

@@ -193,11 +193,13 @@ impl App {
         }
         Panel::left("dev nav").exact_size(270.0).resizable(false).show(ui, |ui| egui::ScrollArea::vertical().show(ui, |ui| self.dev_nav(ui)));
         let m = self.machine().clone();
-        // Through gSender the machine is gSender's to drive; the camera is this app's own.
-        if m.conn == Conn::GSender {
+        // Through another sender the machine is that sender's to drive; the camera is this app's own.
+        if m.conn.through_sender() {
             egui::CentralPanel::default().show(ui, |ui| {
                 if self.dev.page == Page::Camera {
                     egui::ScrollArea::vertical().show(ui, |ui| self.camera_page(ui));
+                } else if m.conn == Conn::NcSender {
+                    self.ncsender_ui(ui, &m);
                 } else {
                     self.gsender_ui(ui, &m);
                 }
@@ -325,6 +327,7 @@ impl App {
                         ui.selectable_value(&mut m.conn, Conn::Wifi, "WiFi");
                     }
                     ui.selectable_value(&mut m.conn, Conn::GSender, "gSender");
+                    ui.selectable_value(&mut m.conn, Conn::NcSender, "ncSender");
                 });
                 if m.conn == Conn::Wifi && m.firmware != Firmware::FluidNc {
                     m.conn = Conn::Serial;
@@ -342,14 +345,19 @@ impl App {
                             ui.add(egui::DragValue::new(&mut m.baud));
                         });
                     }
-                    Conn::Wifi | Conn::GSender => {
+                    Conn::Wifi | Conn::GSender | Conn::NcSender => {
+                        let (label, hint) = match m.conn {
+                            Conn::Wifi => ("Host", "fluidnc.local"),
+                            Conn::GSender => ("gSender at", "192.168.1.20:8000"),
+                            _ => ("ncSender at", "192.168.1.20:8090"),
+                        };
                         ui.horizontal(|ui| {
-                            ui.label(if m.conn == Conn::Wifi { "Host" } else { "gSender at" });
-                            ui.add(egui::TextEdit::singleline(&mut m.host).hint_text(if m.conn == Conn::Wifi { "fluidnc.local" } else { "192.168.1.20:8000" }).desired_width(140.0));
+                            ui.label(label);
+                            ui.add(egui::TextEdit::singleline(&mut m.host).hint_text(hint).desired_width(140.0));
                         });
                     }
                 }
-                if m.conn != Conn::GSender {
+                if !m.conn.through_sender() {
                     ui.horizontal(|ui| {
                         ui.label("RX buffer");
                         ui.add(egui::DragValue::new(&mut m.rx_buffer).range(16..=4096).suffix(" B"));
@@ -376,7 +384,7 @@ impl App {
             }
         });
         let conn = self.machine().conn;
-        if conn != Conn::GSender {
+        if !conn.through_sender() {
             ui.add_space(4.0);
             if connected {
                 if theme::wide(ui, true, "Disconnect").clicked() {
@@ -387,10 +395,12 @@ impl App {
             }
         }
         ui.separator();
-        // Through gSender, gSender jogs, zeroes and talks to the firmware: only its own page and
-        // the camera here.
-        let pages: &[(Page, Icon, &str)] = if self.machine().conn == Conn::GSender {
+        // Through another sender, that sender jogs, zeroes and talks to the firmware: only its own
+        // page and the camera here.
+        let pages: &[(Page, Icon, &str)] = if conn == Conn::GSender {
             &[(Page::Control, Icon::Move, "gSender"), (Page::Camera, Icon::Camera, "Camera")]
+        } else if conn == Conn::NcSender {
+            &[(Page::Control, Icon::Move, "ncSender"), (Page::Camera, Icon::Camera, "Camera")]
         } else {
             &[
                 (Page::Control, Icon::Move, "Jog and zero"),
@@ -400,7 +410,7 @@ impl App {
                 (Page::Firmware, Icon::Gear, "Firmware settings"),
             ]
         };
-        let gsender = self.machine().conn == Conn::GSender;
+        let gsender = conn.through_sender();
         for &(page, icon, label) in pages {
             let on = self.dev.page == page || (gsender && page == Page::Control && self.dev.page != Page::Camera);
             let r = ui.add(egui::Button::selectable(on, format!("      {label}")).min_size(vec2(ui.available_width(), 30.0)));
@@ -473,6 +483,79 @@ impl App {
                 Err(e) => e,
             });
         }
+    }
+
+    fn ncsender_ui(&mut self, ui: &mut egui::Ui, m: &Machine) {
+        ui.heading("ncSender");
+        ui.small("In ncSender: turn on remote control and connect to the machine. The job goes over with M6 tool changes; start it here or in ncSender.");
+        let g = self.ncwatch.as_ref().map(|w| w.state());
+        match &g {
+            None => {
+                if theme::primary(ui, !m.host.trim().is_empty(), "Connect to ncSender").clicked() {
+                    match self.machine_taken() {
+                        Some(other) => self.error = Some(format!("{} is already connected for the job {other}: one machine runs one job at a time", m.name)),
+                        None => self.ncwatch = Some(crate::ncsender::NcWatch::start(m.host.trim())),
+                    }
+                }
+            }
+            Some(g) => {
+                if !g.connected {
+                    match &g.error {
+                        Some(e) => {
+                            ui.colored_label(theme::err(), e);
+                        }
+                        None => {
+                            ui.label("Connecting to ncSender…");
+                        }
+                    }
+                } else {
+                    ui.label(format!("Machine: {}", if g.status.is_empty() { "?" } else { &g.status }));
+                    if let Some(j) = &g.job {
+                        let left = j.remaining_s.map(|s| format!(", about {} min left", (s / 60.0).ceil() as u64)).unwrap_or_default();
+                        ui.label(format!("Job: {}  {}, line {} of {}{left}", j.file, j.status, j.line, j.total));
+                    }
+                    if let Some(e) = &g.error {
+                        ui.colored_label(theme::err(), e);
+                    }
+                    if g.running()
+                        && let Some(w) = &self.ncwatch
+                    {
+                        ui.horizontal(|ui| {
+                            if g.status.to_lowercase().starts_with("hold") {
+                                if ui.button("Resume").clicked() {
+                                    w.realtime(b'~');
+                                }
+                            } else if ui.button("Hold").clicked() {
+                                w.realtime(b'!');
+                            }
+                            if ui.button("Stop job").on_hover_text("Ends the job in ncSender").clicked() {
+                                w.end();
+                            }
+                        });
+                    }
+                }
+                if ui.button(if g.connected { "Disconnect" } else { "Retry" }).clicked() {
+                    self.ncwatch = (!g.connected).then(|| crate::ncsender::NcWatch::start(m.host.trim()));
+                }
+            }
+        }
+        let idle = g.as_ref().is_some_and(|g| g.idle());
+        let name = format!("{}.nc", self.model.as_ref().map_or("job", |m| &m.name));
+        ui.horizontal(|ui| {
+            let send = ui.add_enabled(self.sliced.is_some() && idle, egui::Button::new("Send job to ncSender"));
+            let send = if !idle { send.on_disabled_hover_text("Connect to ncSender first; the machine must be idle, with no job running") } else { send };
+            if send.clicked()
+                && let (Some(s), Some(w)) = (&self.sliced, &self.ncwatch)
+            {
+                w.send(&name, &s.m6);
+            }
+            if let Some(sent) = g.as_ref().and_then(|g| g.sent.clone())
+                && theme::primary(ui, idle, &format!("Start {sent}")).on_hover_text("Starts the job in ncSender. Check the zero and the first tool first.").clicked()
+                && let Some(w) = &self.ncwatch
+            {
+                w.run(&sent);
+            }
+        });
     }
 
     /// Position, jogging, zeroing and the console: beside the monitor and the wizard.

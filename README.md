@@ -21,8 +21,8 @@ Installers are on the [Releases](https://github.com/xorl/slicercam/releases) pag
 - **Setups:** a scan finds holes and openings running sideways through the part and cuts them first, with a side of the stock up, while it is still a block; then the top, and the bottom for two-sided jobs. Holes too long for your tools are cut from both ends. You can reorder, add or drop setups and their steps; the preview turns the stock between them, and the job pauses (M0) so you can re-zero.
 - **Tool and material libraries,** with imports from Fusion 360 and CamCraft tool libraries.
 - **Preview:** a stock-removal simulation with a warning when a rapid would hit stock.
-- **G-code** for GRBL 1.1 and FluidNC, with arcs: one file with `M6` tool changes (for gSender), or one file per tool.
-- **Machine:** connect over USB, FluidNC Wi-Fi or gSender. Jog, zero, probe, run and resume a job from a line. Watch it through an RTSP or ONVIF network camera.
+- **G-code** for GRBL 1.1 and FluidNC, with arcs: one file with `M6` tool changes (for gSender and ncSender), or one file per tool.
+- **Machine:** connect over USB, FluidNC Wi-Fi, gSender or ncSender (with its remote control turned on). Jog, zero, probe, run and resume a job from a line. Watch it through an RTSP or ONVIF network camera.
 
 ## Before you cut
 
