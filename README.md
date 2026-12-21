@@ -14,6 +14,7 @@ Installers are on the [Releases](https://github.com/xorl/slicercam/releases) pag
 ## What it does
 
 - **Opens** STL, STEP, IGES, OBJ, 3MF and glTF models, 2D DXF outlines, and whole-setup STEP files (part, stock and vise in one file).
+- **Job tabs:** open several jobs at once, each in its own tab on its own machine, and run them side by side. A machine connected in one tab is taken for the others; tabs behind keep calculating, opening and running.
 - **Prepare:** place, turn, scale, mirror and array the part. Set the stock, and hold it in simple vise jaws or your own vise model.
 - **Cutting steps:** facing, roughing, wall contours, 3D finishing, drilling, helical boring, countersinks and a cutout with tabs. Auto plan picks them from the part and the tools you have.
 - **Roughing in rings,** one stepover at a time, climb milling. Each pocket is cut to its floor before moving on, and the feed slows where the tool meets extra material.
