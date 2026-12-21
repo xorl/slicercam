@@ -15,6 +15,7 @@ mod pathcache;
 mod ops_ui;
 mod sender;
 mod settings;
+mod setups;
 mod sim;
 mod space_mouse;
 mod theme;
@@ -346,6 +347,7 @@ impl Model {
             force_through: stock.force_through,
             to_surface: false,
             progress: None,
+            region: None,
         };
         (part, setup)
     }
@@ -516,6 +518,9 @@ struct Project {
     /// Changes made to the part after opening it.
     #[serde(default)]
     xforms: Vec<Xf>,
+    /// Side setups, cut before the top: openings running sideways through the part.
+    #[serde(default)]
+    setups: Vec<setups::Stage>,
 }
 
 /// A job being opened on a thread of its own.
@@ -584,12 +589,13 @@ fn read_job(p: Project, kit: &Machine, step: &std::sync::Mutex<(u32, String)>) -
 fn job_key(p: &Project, kit: &Machine) -> Option<String> {
     let ops: Vec<Op> = p.ops.iter().filter(|o| o.enabled).cloned().collect();
     let passes = tools::resolve(kit, &p.material, &ops).ok()?;
+    let sides: Vec<Option<Vec<Pass>>> = p.setups.iter().map(|st| tools::resolve(kit, &p.material, &st.ops.iter().filter(|o| o.enabled).cloned().collect::<Vec<_>>()).ok()).collect();
     let stamp = |path: &Path| {
         std::fs::metadata(path).ok().map(|m| (m.len(), m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_nanos())))
     };
     let exe = std::env::current_exe().ok().and_then(|e| stamp(&e));
     let job = serde_json::to_string(p).ok()?;
-    Some(format!("{job}\n{passes:?}\n{:?}\n{:?}\n{exe:?}", p.model.as_deref().map(stamp), p.vise.as_ref().map(|v| stamp(&v.0))))
+    Some(format!("{job}\n{passes:?}\n{sides:?}\n{:?}\n{:?}\n{exe:?}", p.model.as_deref().map(stamp), p.vise.as_ref().map(|v| stamp(&v.0))))
 }
 
 fn vises_file() -> std::path::PathBuf {
@@ -816,7 +822,7 @@ fn top_in(t: &Tri, [x0, y0, x1, y1]: [f64; 4]) -> Option<f64> {
 
 #[derive(Clone)]
 pub struct Sliced {
-    /// Toolpaths for the preview, a second side's turned back into the first's frame.
+    /// Toolpaths for the preview, every setup's turned back into the stock's own frame.
     pub moves: Vec<cam::Move>,
     pub passes: Vec<Pass>,
     pub layers: u32,
@@ -824,13 +830,26 @@ pub struct Sliced {
     pub split: Vec<(String, String)>,
     pub m6: String,
     pub warnings: Vec<String>,
-    /// The first program of the second side, if there is one: the part is turned over before it.
-    pub flip_at: Option<usize>,
-    /// The first move of the second side, if there is one: from there the tool reaches up into
-    /// the stock from below, in the first side's frame.
-    pub side_b: Option<usize>,
+    /// The setups in order, the first starting at move and program 0: the stock is turned
+    /// before each of the others.
+    pub ups: Vec<Up>,
     /// Holding tabs, for the preview, trimmed to the stock.
     pub tabs: Vec<Tri>,
+}
+
+/// Where a setup starts in a job: the face up, its first move and its first program.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Up {
+    pub face: cam::Face,
+    pub moves: usize,
+    pub program: usize,
+}
+
+impl Sliced {
+    /// The setup move `i` is in.
+    pub fn up_at(&self, i: usize) -> usize {
+        self.ups.iter().rposition(|u| u.moves <= i).unwrap_or(0)
+    }
 }
 
 #[derive(PartialEq, Clone, Copy, Debug)]
@@ -866,6 +885,7 @@ struct Snap {
     tabs: bool,
     tab_opts: cam::TabOpts,
     two_sided: bool,
+    setups: Vec<setups::Stage>,
     dxf: Option<(f64, bool)>,
 }
 
@@ -949,10 +969,14 @@ pub(crate) struct App {
     shown: usize,
     playing: bool,
     play_rate: f64,
-    /// Two-sided playback: how far the stock is turned over on screen (0 side A up, 1 side B
-    /// up), whether playback stopped at the turn to say so, and whether that reminder is open.
+    /// Playback across setups: the stock on screen turns from `turn_from` to setup `turn_to`'s
+    /// face up, `turned` of the way there (0 to 1). Playback stops at each setup's start to say
+    /// so, once: `turn_asked` is the last setup it stopped at, `turn_note` whether that
+    /// reminder is open.
     turned: f32,
-    turn_asked: bool,
+    turn_from: setups::Mat,
+    turn_to: usize,
+    turn_asked: usize,
     turn_note: bool,
     /// The part looked at along each axis, for which way up to machine it, and what it was
     /// worked out for: triangles, changes made, size in µm.
@@ -980,6 +1004,8 @@ pub(crate) struct App {
     library: Machine,
     saved_lib: Vec<u8>,
     two_sided: bool,
+    /// Side setups, cut in this order before the top (and bottom).
+    setups: Vec<setups::Stage>,
     auto_notes: Vec<String>,
     /// What happened: errors, warnings, notes. Shown docked at the bottom or in its own window.
     log: Vec<(f64, Level, String)>,
@@ -1070,8 +1096,10 @@ impl Default for App {
             shown: usize::MAX,
             playing: false,
             play_rate: 100.0,
-            turned: 0.0,
-            turn_asked: false,
+            turned: 1.0,
+            turn_from: setups::IDENTITY,
+            turn_to: 0,
+            turn_asked: 0,
             turn_note: false,
             views: None,
             advice_hidden: None,
@@ -1092,6 +1120,7 @@ impl Default for App {
             library: tools::library(),
             saved_lib: Vec::new(),
             two_sided: false,
+            setups: Vec::new(),
             auto_notes: Vec::new(),
             log: Vec::new(),
             gwatch: None,
@@ -1206,9 +1235,10 @@ impl eframe::App for App {
             // whole moves only, so a long rapid lands in one frame
             let mut budget = self.play_rate * ui.input(|i| i.stable_dt) as f64;
             while budget > 0.0 && self.shown < s.moves.len() {
-                // side A done: stop to turn the part over, once each time playback passes here
-                if s.side_b == Some(self.shown) && !self.turn_asked {
-                    (self.turn_asked, self.turn_note, self.playing) = (true, true, false);
+                // a setup done: stop to turn the stock, once each time playback passes here
+                let k = s.up_at(self.shown);
+                if k > self.turn_asked && s.ups[k].moves == self.shown {
+                    (self.turn_asked, self.turn_note, self.playing) = (k, true, false);
                     break;
                 }
                 let (a, b) = (s.moves[self.shown.max(1) - 1].p, s.moves[self.shown].p);
@@ -1219,16 +1249,16 @@ impl eframe::App for App {
             self.dirty = true;
             ui.ctx().request_repaint();
         }
-        // the stock turns over on screen as playback goes from side A to side B, and back
+        // the stock turns on screen as playback goes from one setup to the next, and back
         if let Some(s) = &self.sliced {
-            let b = s.side_b.filter(|_| self.previewing);
-            if b.is_none_or(|b| self.shown < b) {
-                self.turn_asked = false;
+            let to = if self.previewing { s.up_at(self.shown) } else { 0 };
+            self.turn_asked = self.turn_asked.min(to);
+            if to != self.turn_to {
+                self.turn_from = self.shown_turn();
+                (self.turn_to, self.turned) = (to, 0.0);
             }
-            let want = if b.is_some_and(|b| self.shown >= b) { 1.0 } else { 0.0 };
-            if self.turned != want {
-                let step = ui.input(|i| i.stable_dt) / 1.4;
-                self.turned = if want > self.turned { (self.turned + step).min(want) } else { (self.turned - step).max(want) };
+            if self.turned < 1.0 {
+                self.turned = (self.turned + ui.input(|i| i.stable_dt) / 1.4).min(1.0);
                 self.dirty = true;
                 ui.ctx().request_repaint();
             }
@@ -1442,6 +1472,7 @@ impl App {
             tabs: self.tabs,
             tab_opts: self.tab_opts,
             two_sided: self.two_sided,
+            setups: self.setups.clone(),
             dxf: self.model.as_ref().and_then(|m| m.dxf.as_ref()).map(|d| (d.depth, d.pockets)),
         }
     }
@@ -1463,7 +1494,7 @@ impl App {
             }
             h.seat = seat;
         }
-        (self.material, self.tabs, self.tab_opts, self.two_sided) = (s.material, s.tabs, s.tab_opts, s.two_sided);
+        (self.material, self.tabs, self.tab_opts, self.two_sided, self.setups) = (s.material, s.tabs, s.tab_opts, s.two_sided, s.setups);
         self.editing = self.editing.filter(|&i| i < self.ops.len());
         self.dirty = true;
     }
@@ -1523,6 +1554,7 @@ impl App {
             tab_opts: self.tab_opts,
             two_sided: self.two_sided,
             xforms: self.model.as_ref().map_or(Vec::new(), |m| m.xforms.clone()),
+            setups: self.setups.clone(),
         }
     }
 
@@ -1665,7 +1697,7 @@ impl App {
             Some(i) => self.current = i,
             None => self.note = Some(format!("the job was set up for machine {}, which is not here: using {}", p.machine, self.machine().name)),
         }
-        (self.material, self.ops, self.tabs, self.tab_opts, self.two_sided) = (p.material, p.ops, p.tabs, p.tab_opts, p.two_sided);
+        (self.material, self.ops, self.tabs, self.tab_opts, self.two_sided, self.setups) = (p.material, p.ops, p.tabs, p.tab_opts, p.two_sided, p.setups);
         (self.sliced, self.dirty, self.fit, self.previewing, self.editing, self.stale) = (None, true, true, false, None, false);
         (self.undo, self.redo, self.last) = (Vec::new(), Vec::new(), None);
         self.tab = Tab::Cam;
@@ -1733,16 +1765,52 @@ impl App {
         }
         self.model = Some(m);
         self.model_path = Some(path.into());
+        // another part: its own scan
+        self.setups.clear();
         (self.sliced, self.error, self.dirty, self.fit, self.previewing) = (None, None, true, true, false);
     }
 
     /// What the cutter must stay out of: the jaws and the vise.
     fn avoid(&self) -> Vec<Tri> {
-        let mut avoid = self.stock.jaw_tris();
+        self.avoid_for(self.stock.size)
+    }
+
+    /// The jaws and the vise round the stock standing `size` (a side setup's: turned on end).
+    fn avoid_for(&self, size: [f64; 3]) -> Vec<Tri> {
+        let mut avoid = Stock { size, ..self.stock.clone() }.jaw_tris();
         if let Some(h) = &self.holder {
-            avoid.extend(h.work(self.stock.size));
+            avoid.extend(h.work(size));
         }
         avoid
+    }
+
+    /// The side setups with steps switched on, ready to plan, or what stops one.
+    fn side_plans(&self, part: &[Tri], base: &cam::Setup) -> Result<Vec<setups::SidePlan>, String> {
+        let kit = self.kit();
+        self.setups
+            .iter()
+            .filter(|st| st.ops.iter().any(|o| o.enabled))
+            .map(|st| {
+                let ops: Vec<Op> = st.ops.iter().filter(|o| o.enabled).cloned().collect();
+                let passes = tools::resolve(&kit, &self.material, &ops).map_err(|e| format!("{}: {e}", st.face.title()))?;
+                let dims = setups::Frame::of(st.face, self.stock.size).dims;
+                Ok(setups::prepare(st, part, base, self.avoid_for(dims), passes))
+            })
+            .collect()
+    }
+
+    /// Scans the part for openings running sideways through it and sets up a side setup for
+    /// each way they run, with steps from the machine's tools; notes what can't be cut.
+    fn scan_sides(&mut self) -> Vec<String> {
+        let Some(m) = &self.model else { return Vec::new() };
+        let part = m.placed(self.stock.part_at);
+        let (stages, mut notes) = setups::propose(&part, self.stock.size, &self.kit(), &self.material, self.stock.res);
+        for st in &stages {
+            notes.insert(0, format!("{}: {}", st.face.title(), st.why));
+        }
+        self.setups = stages;
+        self.dirty = true;
+        notes
     }
 
     /// The operations that are switched on.
@@ -1769,9 +1837,13 @@ impl App {
         // round it with the material outside kept
         let tabs = (self.tabs && (self.stock.keep_outside || ops.iter().any(|o| o.kind == OpKind::Contour))).then_some(self.tab_opts);
         let two = self.two_sided;
+        let sides = match self.side_plans(&part, &setup) {
+            Ok(s) => s,
+            Err(e) => return self.error = Some(e),
+        };
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let _ = tx.send(slice_job(&part, &avoid, &setup, passes, &name, tabs, two));
+            let _ = tx.send(slice_job(&part, &avoid, &setup, passes, &name, tabs, two, sides));
         });
         self.slicing = Some(rx);
         self.slicing_key = self.job_key_now();
@@ -1787,6 +1859,8 @@ impl App {
                     self.log.push((self.started.elapsed().as_secs_f64(), Level::Info, format!("auto: {n}")));
                 }
                 (self.ops, self.auto_notes, self.error, self.editing) = (ops, notes, None, None);
+                let sides = self.scan_sides();
+                self.auto_notes.extend(sides);
                 // the contour cuts through the stock: something has to hold the part
                 if self.ops.iter().any(|o| o.kind == OpKind::Contour) && !self.tabs {
                     (self.tabs, self.tab_opts.style) = (true, cam::TabStyle::Tabs);
@@ -1795,6 +1869,13 @@ impl App {
             }
             Err(e) => self.error = Some(e),
         }
+    }
+
+    /// How the stock is turned on screen now, in the preview.
+    fn shown_turn(&self) -> setups::Mat {
+        let to = self.sliced.as_ref().and_then(|s| s.ups.get(self.turn_to)).map_or(setups::IDENTITY, |u| setups::rot(u.face));
+        let t = f64::from(self.turned.clamp(0.0, 1.0));
+        setups::between(&self.turn_from, &to, t * t * (3.0 - 2.0 * t))
     }
 
     fn exit_preview(&mut self) {
@@ -1824,13 +1905,18 @@ impl App {
         let d = self.display;
         // Turned over front to back for side B: half a turn about X through the stock's middle,
         // eased, so side B's moves (kept in side A's frame) land on top as they run.
-        let t = if previewing { f64::from(self.turned) } else { 0.0 };
-        let angle = std::f64::consts::PI * t * t * (3.0 - 2.0 * t);
-        let (cos, sin) = (angle.cos(), angle.sin());
-        let (y0, z0) = (sy / 2.0, -sz / 2.0);
-        let turn = |p: [f64; 3]| if t == 0.0 { p } else { [p[0], y0 + (p[1] - y0) * cos - (p[2] - z0) * sin, z0 + (p[1] - y0) * sin + (p[2] - z0) * cos] };
+        let r = if previewing { self.shown_turn() } else { setups::IDENTITY };
+        let turned = r != setups::IDENTITY;
+        let c = [sx / 2.0, sy / 2.0, -sz / 2.0];
+        let turn = |p: [f64; 3]| {
+            if !turned {
+                return p;
+            }
+            let q = setups::apply(&r, [p[0] - c[0], p[1] - c[1], p[2] - c[2]]);
+            [q[0] + c[0], q[1] + c[1], q[2] + c[2]]
+        };
         let turn_tris = |tris: &[Tri]| -> Vec<Tri> { tris.iter().map(|t| [turn(t[0]), turn(t[1]), turn(t[2])]).collect() };
-        let turning = t > 0.0 && t < 1.0;
+        let turning = previewing && self.turned < 1.0;
         let mat = library::colour(&self.materials, &self.material);
         if let Some(m) = &self.model {
             if !previewing || d.part {
@@ -1876,13 +1962,14 @@ impl App {
         }
         if let (true, true, Some(sim)) = (previewing, d.stock, &self.sim) {
             let mut m = sim.mesh();
-            if t > 0.0 {
+            if turned {
                 for p in &mut m.positions {
                     let q = turn([p.x, p.y, p.z]);
                     *p = Vec3::new(q[0], q[1], q[2]);
                 }
                 for n in &mut m.normals {
-                    *n = Vec3::new(n.x, n.y * cos - n.z * sin, n.y * sin + n.z * cos);
+                    let q = setups::apply(&r, [n.x, n.y, n.z]);
+                    *n = Vec3::new(q[0], q[1], q[2]);
                 }
             }
             scene.meshes.push(SceneMesh::solid(Arc::new(m), Rgb(mat[0], mat[1], mat[2])));
@@ -1988,17 +2075,18 @@ pub fn off_spoilboard(avoid: &[Tri], sz: f64) -> bool {
 /// What is left over the stock's bottom where nothing may cut through it, and a skin's default.
 const SKIN: f64 = 0.3;
 
-/// Plan and post a job, on one side or two, with holding tabs or not: the app's Slice and the MCP
-/// server's `slice` both run this. Two-sided: the first side is cut down to the part's middle,
-/// then the part is turned over front to back and the second side cut down to the same middle.
-fn slice_job(part: &[Tri], avoid: &[Tri], setup: &cam::Setup, passes: Vec<Pass>, name: &str, tabs: Option<cam::TabOpts>, two_sided: bool) -> Result<Sliced, String> {
-    let [_, sy, sz] = setup.stock;
+/// Plan and post a job: its side setups first, each in its own frame, then the top, then
+/// (two-sided) the bottom, with holding tabs or not. The app's Slice and the MCP server's
+/// `slice` both run this. Two-sided: the top is cut down to the part's middle, then the part is
+/// turned over front to back and the bottom cut up to the same middle.
+#[allow(clippy::too_many_arguments)]
+fn slice_job(part: &[Tri], avoid: &[Tri], setup: &cam::Setup, passes: Vec<Pass>, name: &str, tabs: Option<cam::TabOpts>, two_sided: bool, sides: Vec<setups::SidePlan>) -> Result<Sliced, String> {
+    let [_, _, sz] = setup.stock;
     let d_max = passes.iter().map(|p| p.d).fold(0.0, f64::max);
     let safe = setup.safe_z + cam::top(avoid).unwrap_or(0.0).max(0.0);
     let low = part.iter().flatten().map(|p| p[2]).fold(0.0, f64::min).max(-sz);
     let mid = (low + cam::top(part).unwrap_or(0.0)) / 2.0;
-    // Each side's part and floor, in its own work frame.
-    let mut s = Sliced { moves: Vec::new(), passes: Vec::new(), layers: 0, split: Vec::new(), m6: String::new(), warnings: Vec::new(), flip_at: None, side_b: None, tabs: Vec::new() };
+    let mut s = Sliced { moves: Vec::new(), passes: Vec::new(), layers: 0, split: Vec::new(), m6: String::new(), warnings: Vec::new(), ups: Vec::new(), tabs: Vec::new() };
     // Cutting through the stock is only safe when the fixture holds it up off the spoilboard
     // (some of it reaches below the stock), unless forced: then a 2D contour cuts the part free
     // at the stock's bottom, where the tabs hold it. Otherwise nothing goes all the way through.
@@ -2016,29 +2104,59 @@ fn slice_job(part: &[Tri], avoid: &[Tri], setup: &cam::Setup, passes: Vec<Pass>,
     if !two_sided && !contour && floor > -sz + 0.01 {
         s.warnings.push("no Cut out step: nothing cuts the part out of the stock. Tick Leave the stock round the part and press Suggest steps, or add a Cut out step, to cut it out with tabs".into());
     }
-    let sides = if two_sided { vec![(part.to_vec(), mid), (cam::flip(part, setup.stock), -sz - mid)] } else { vec![(part.to_vec(), floor)] };
-    for (k, (part, floor)) in sides.iter().enumerate() {
-        // The second side's holes turned over with the part; its countersinks open downward then.
-        let holes = if k == 1 { setup.holes.iter().map(|h| h.flipped(setup.stock)).collect() } else { setup.holes.clone() };
-        let cones = if k == 1 { Vec::new() } else { setup.cones.clone() };
-        let mut setup = cam::Setup { floor: *floor, holes, cones, cut_out_at, to_surface: two_sided, ..setup.clone() };
+    let faces = if two_sided { vec![cam::Face::Top, cam::Face::Bottom] } else { vec![cam::Face::Top] };
+    let count = sides.len() + faces.len();
+    let share = |k: usize| {
         if let Some(Ok(mut p)) = setup.progress.as_ref().map(|t| t.lock()) {
-            (p.span, p.base) = (1.0 / sides.len() as f32, k as f32 / sides.len() as f32);
+            (p.span, p.base) = (1.0 / count as f32, k as f32 / count as f32);
         }
-        let label = if two_sided { ["Side A: ", "Side B: "][k] } else { "" };
+    };
+    // Each setup's toolpaths, turned back into the stock's frame, after those before it.
+    let add = |s: &mut Sliced, face: cam::Face, plan: cam::Plan, passes: &[Pass], safe: f64| {
+        let n = s.ups.len();
+        let label = if count > 1 { format!("{} {}: ", n + 1, face.title()) } else { String::new() };
+        s.warnings.extend(plan.warnings.iter().map(|w| format!("{label}{w}")));
+        let frame = setups::Frame::of(face, setup.stock);
+        let (pass_off, layer_off) = (s.passes.len(), if s.moves.is_empty() { 0 } else { s.layers + 1 });
+        s.ups.push(Up { face, moves: s.moves.len(), program: s.split.len() });
+        s.moves.extend(plan.moves.iter().map(|m| cam::Move { p: frame.back(m.p), pass: m.pass + pass_off, layer: m.layer + layer_off, ..*m }));
+        s.layers = s.moves.iter().map(|m| m.layer).max().unwrap_or(0);
+        s.passes.extend(passes.iter().cloned());
+        if n > 0 {
+            let before = s.m6.strip_suffix("M30\n").unwrap_or(&s.m6).to_string();
+            s.m6 = before + format!("(Setup {}, {}: {} Zero X/Y on the stock's front-left corner as it now sits, and Z on its top.)\nM0\n", n + 1, face.title().to_lowercase(), face.how()).as_str();
+        }
+        s.split.extend(io::post(&plan.moves, passes, safe, name, io::Changes::Split).into_iter().map(|(t, g)| (format!("{label}{t}"), g)));
+        s.m6 += &io::post(&plan.moves, passes, safe, name, io::Changes::M6).pop().map(|p| p.1).unwrap_or_default();
+    };
+    for (k, side) in sides.into_iter().enumerate() {
+        share(k);
+        let setup = cam::Setup { progress: setup.progress.clone(), ..side.setup };
+        let plan = cam::plan(&side.part, &side.avoid, &setup, &side.passes)?;
+        let safe = setup.safe_z + cam::top(&side.avoid).unwrap_or(0.0).max(0.0);
+        add(&mut s, side.face, plan, &side.passes, safe);
+    }
+    let flip = setups::Frame::of(cam::Face::Bottom, setup.stock);
+    for (k, &face) in faces.iter().enumerate() {
+        // Each side's part and floor, in its own work frame; the bottom's holes turned over with
+        // the part, its countersinks opening downward then.
+        let (part, floor) = if face == cam::Face::Bottom { (flip.tris(part), -sz - mid) } else { (part.to_vec(), if two_sided { mid } else { floor }) };
+        let holes = if face == cam::Face::Bottom { setup.holes.iter().map(|h| h.flipped(setup.stock)).collect() } else { setup.holes.clone() };
+        let cones = if face == cam::Face::Bottom { Vec::new() } else { setup.cones.clone() };
+        let mut setup = cam::Setup { floor, holes, cones, cut_out_at, to_surface: two_sided, ..setup.clone() };
+        share(count - faces.len() + k);
         let avoid = avoid.to_vec();
         if let Some(opts) = tabs
-            && k + 1 == sides.len()
+            && k + 1 == faces.len()
         {
-            // Holding only where the last cut sets the part free.
-            // where the last cut frees the part
-            let free_at = setup.cut_out_at.unwrap_or(*floor);
+            // holding only where the last cut sets the part free
+            let free_at = setup.cut_out_at.unwrap_or(floor);
             if two_sided || free_at <= -sz + 0.01 {
                 match opts.style {
                     cam::TabStyle::Tabs => {
-                        let t = cam::tabs(part, &cam::Setup { floor: free_at, progress: None, ..setup.clone() }, d_max, &opts);
+                        let t = cam::tabs(&part, &cam::Setup { floor: free_at, progress: None, ..setup.clone() }, d_max, &opts);
                         // the boxes reach out past the cutter's path, beyond the stock: shown trimmed to it
-                        let shown = if k == 1 { cam::flip(&t, setup.stock) } else { t.clone() };
+                        let shown: Vec<Tri> = if face == cam::Face::Bottom { t.iter().map(|q| q.map(|p| flip.back(p))).collect() } else { t.clone() };
                         let trim = |p: [f64; 3]| [p[0].clamp(0.0, setup.stock[0]), p[1].clamp(0.0, setup.stock[1]), p[2].clamp(-sz, 0.0)];
                         s.tabs = shown.iter().map(|t| [trim(t[0]), trim(t[1]), trim(t[2])]).collect();
                         setup.tabs = t;
@@ -2056,23 +2174,8 @@ fn slice_job(part: &[Tri], avoid: &[Tri], setup: &cam::Setup, passes: Vec<Pass>,
                 s.warnings.push("no tabs: the part does not go through the stock, so the stock below holds it".into());
             }
         }
-        let plan = cam::plan(part, &avoid, &setup, &passes)?;
-        s.warnings.extend(plan.warnings.iter().map(|w| format!("{label}{w}")));
-        let back = |p: [f64; 3]| if k == 1 { [p[0], sy - p[1], -sz - p[2]] } else { p };
-        let (pass_off, layer_off) = (s.passes.len(), if k == 1 { s.layers + 1 } else { 0 });
-        if k == 1 {
-            s.side_b = Some(s.moves.len());
-        }
-        s.moves.extend(plan.moves.iter().map(|m| cam::Move { p: back(m.p), pass: m.pass + pass_off, layer: m.layer + layer_off, ..*m }));
-        s.layers = s.moves.iter().map(|m| m.layer).max().unwrap_or(0);
-        s.passes.extend(passes.iter().cloned());
-        if k == 1 {
-            s.flip_at = Some(s.split.len());
-            let first = s.m6.strip_suffix("M30\n").unwrap_or(&s.m6).to_string();
-            s.m6 = first + "(Turn the part over front to back. Zero X/Y on the stock's front-left corner and Z on its top again.)\nM0\n";
-        }
-        s.split.extend(io::post(&plan.moves, &passes, safe, name, io::Changes::Split).into_iter().map(|(t, g)| (format!("{label}{t}"), g)));
-        s.m6 += &io::post(&plan.moves, &passes, safe, name, io::Changes::M6).pop().map(|p| p.1).unwrap_or_default();
+        let plan = cam::plan(&part, &avoid, &setup, &passes)?;
+        add(&mut s, face, plan, &passes, safe);
     }
     Ok(s)
 }
@@ -2128,7 +2231,7 @@ mod tests {
         let row = Cutting { material: "oak".into(), op: Some(OpKind::Rough), feed: 1500.0, plunge: Some(300.0), rpm: 18000.0, step_down: Some(2.0), stepover: Some(2.5), ..Default::default() };
         let mut kit = Machine::new("router");
         kit.tools = vec![Tool { name: "6mm".into(), kind: cam::ToolKind::Flat, diameter: 6.0, center_cutting: Some(true), cutting: vec![row], ..Default::default() }];
-        let job = || Project { model: Some(part.clone()), dxf: None, stock: serde_json::from_str(r#"{"size":[50.0,50.0,10.0],"part_at":[5.0,5.0,0.0],"jaws":[],"grip":5.0,"jaw_thickness":15.0,"jaw_overhang":20.0,"safe_z":5.0,"res":0.2}"#).unwrap(), vise: None, vise_roles: Vec::new(), machine: "router".into(), material: "oak".into(), ops: vec![Op::new(OpKind::Rough, "6mm")], tabs: false, tab_opts: cam::TabOpts::default(), two_sided: false, xforms: Vec::new() };
+        let job = || Project { model: Some(part.clone()), dxf: None, stock: serde_json::from_str(r#"{"size":[50.0,50.0,10.0],"part_at":[5.0,5.0,0.0],"jaws":[],"grip":5.0,"jaw_thickness":15.0,"jaw_overhang":20.0,"safe_z":5.0,"res":0.2}"#).unwrap(), vise: None, vise_roles: Vec::new(), machine: "router".into(), material: "oak".into(), ops: vec![Op::new(OpKind::Rough, "6mm")], tabs: false, tab_opts: cam::TabOpts::default(), two_sided: false, xforms: Vec::new(), setups: Vec::new() };
         let key = job_key(&job(), &kit).expect("no key");
         assert_eq!(job_key(&job(), &kit).as_ref(), Some(&key), "the same job, another key");
         let mut deeper = job();
@@ -2170,23 +2273,49 @@ mod tests {
         let deepest = |s: &Sliced, op: OpKind| s.moves.iter().filter(|m| !m.rapid && s.passes[m.pass].op == op).map(|m| m.p[2]).fold(f64::MAX, f64::min);
         let tabs = Some(cam::TabOpts::default());
         // on the spoilboard: the contour stops at the part's bottom, no tabs, and a warning
-        let s = slice_job(&block, &[], &setup, passes(), "t", tabs, false).unwrap();
+        let s = slice_job(&block, &[], &setup, passes(), "t", tabs, false, Vec::new()).unwrap();
         assert!((deepest(&s, OpKind::Contour) + 4.0).abs() < 1e-6, "cut {}", deepest(&s, OpKind::Contour));
         assert!(s.tabs.is_empty() && s.warnings.iter().any(|w| w.contains("spoilboard")));
         // a part as thick as the stock still leaves a skin over the spoilboard
         let thick = cam::box_tris([10.0, 10.0, -8.0], [30.0, 30.0, 0.0]);
-        let s = slice_job(&thick, &[], &cam::Setup { floor: -8.0, ..setup.clone() }, passes(), "t", tabs, false).unwrap();
+        let s = slice_job(&thick, &[], &cam::Setup { floor: -8.0, ..setup.clone() }, passes(), "t", tabs, false, Vec::new()).unwrap();
         assert!(s.moves.iter().all(|m| m.p[2] >= -8.0 + SKIN - 1e-6) && s.tabs.is_empty());
         // held up by jaws reaching below the stock: through to its bottom, with tabs; roughing
         // stays at the part's bottom
         let jaws = cam::box_tris([-15.0, -20.0, -18.0], [0.0, 60.0, -3.0]);
-        let s = slice_job(&block, &jaws, &setup, passes(), "t", tabs, false).unwrap();
+        let s = slice_job(&block, &jaws, &setup, passes(), "t", tabs, false, Vec::new()).unwrap();
         assert!((deepest(&s, OpKind::Contour) + 8.0).abs() < 1e-6, "cut {}", deepest(&s, OpKind::Contour));
         assert!(deepest(&s, OpKind::Rough) >= -4.0 - 1e-6);
         assert!(!s.tabs.is_empty() && cam::top(&s.tabs).unwrap() < -4.0);
         // forced, on the spoilboard: through as well
-        let s = slice_job(&block, &[], &cam::Setup { force_through: true, ..setup.clone() }, passes(), "t", tabs, false).unwrap();
+        let s = slice_job(&block, &[], &cam::Setup { force_through: true, ..setup.clone() }, passes(), "t", tabs, false, Vec::new()).unwrap();
         assert!((deepest(&s, OpKind::Contour) + 8.0).abs() < 1e-6 && !s.tabs.is_empty());
+    }
+
+    /// A block with a square hole along X: a left-side setup roughs the hole out first, its
+    /// moves turned back into the stock's frame and staying in the hole, then the top.
+    #[test]
+    fn a_side_setup_cuts_its_opening_first() {
+        use cam::tests::pass;
+        let mut part = cam::box_tris([10.0, 10.0, -20.0], [30.0, 30.0, -13.0]);
+        part.extend(cam::box_tris([10.0, 10.0, -7.0], [30.0, 30.0, 0.0]));
+        part.extend(cam::box_tris([10.0, 10.0, -13.0], [30.0, 17.0, -7.0]));
+        part.extend(cam::box_tris([10.0, 23.0, -13.0], [30.0, 30.0, -7.0]));
+        let setup = cam::Setup { stock: [40.0, 40.0, 20.0], floor: -20.0, safe_z: 5.0, res: 0.2, keep_outside: true, ..Default::default() };
+        let stage = setups::Stage { face: cam::Face::Left, ops: Vec::new(), why: String::new(), depth: None };
+        let side = setups::prepare(&stage, &part, &setup, Vec::new(), vec![pass(OpKind::Rough, 3.0, 2.0, 0.0)]);
+        let s = slice_job(&part, &[], &setup, vec![pass(OpKind::Rough, 3.0, 2.0, 0.0)], "t", None, false, vec![side]).unwrap();
+        assert_eq!(s.ups.iter().map(|u| u.face).collect::<Vec<_>>(), [cam::Face::Left, cam::Face::Top]);
+        let side_cuts: Vec<_> = s.moves[..s.ups[1].moves].iter().filter(|m| !m.rapid).collect();
+        assert!(!side_cuts.is_empty());
+        // in the hole, never in the part round it, and right through to its far side
+        for m in side_cuts.iter().filter(|m| m.p[0] > 10.0) {
+            assert!(m.p[1] > 18.0 && m.p[1] < 22.0 && m.p[2] > -12.0 && m.p[2] < -8.0, "side cut at {:?}", m.p);
+        }
+        assert!(side_cuts.iter().any(|m| m.p[0] > 29.9), "through to X {}", side_cuts.iter().map(|m| m.p[0]).fold(0.0, f64::max));
+        assert_eq!(s.split.len(), 2);
+        assert!(s.split[0].0.starts_with("1 Left side up: ") && s.split[1].0.starts_with("2 Top up: "));
+        assert!(s.m6.contains("(Setup 2, top up: ") && s.m6.contains("M0"), "the pause names the next setup");
     }
 
     /// Two-sided, a thin plate under a tall block: side A clears down to the plate's top though
@@ -2199,8 +2328,9 @@ mod tests {
         part.extend(cam::box_tris([15.0, 15.0, -12.0], [25.0, 25.0, 0.0]));
         let setup = cam::Setup { stock: [40.0, 40.0, 16.0], floor: -16.0, safe_z: 5.0, res: 0.2, keep_outside: true, ..Default::default() };
         let passes = vec![pass(OpKind::Rough, 3.0, 2.0, 0.0), pass(OpKind::Contour, 3.0, 2.0, 0.0)];
-        let s = slice_job(&part, &[], &setup, passes, "t", Some(cam::TabOpts::default()), true).unwrap();
-        let b = s.side_b.expect("two sides");
+        let s = slice_job(&part, &[], &setup, passes, "t", Some(cam::TabOpts::default()), true, Vec::new()).unwrap();
+        assert_eq!(s.ups.len(), 2, "two sides");
+        let b = s.ups[1].moves;
         let side_a = &s.moves[..b];
         // beside the block, over the plate: rows run there end to end, so look at their ends' Y
         let over_plate = |m: &&cam::Move| !m.rapid && m.p[1] > 6.0 && m.p[1] < 13.0;

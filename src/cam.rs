@@ -233,7 +233,13 @@ pub struct Setup {
     pub to_surface: bool,
     /// Where planning has got to, for a progress bar.
     pub progress: Option<Tracker>,
+    /// Where the clearing passes may cut, if not everywhere: a side setup's openings. Drilling,
+    /// boring and countersinks go by their holes alone.
+    pub region: Option<Region>,
 }
+
+/// Whether a point (X, Y) is somewhere a pass may cut.
+pub type Region = std::sync::Arc<dyn Fn(f64, f64) -> bool + Send + Sync>;
 
 /// Planning progress: `done` runs from `base` to `base + span` over one plan, so a caller
 /// making several plans gives each its share.
@@ -772,6 +778,19 @@ pub fn plan(part: &[Tri], avoid: &[Tri], setup: &Setup, passes: &[Pass]) -> Resu
     let obstacles_at = |floor: f64, vise: &Heightmap| part_at(floor).with(vise).with(&Heightmap::of(&setup.tabs, lo, hi, res, nothing(floor)));
     let vise = vise_at(setup.floor);
     let obstacles = obstacles_at(setup.floor, &vise);
+    // Outside the region the stock's top stands as if it were the part: nothing cuts below it.
+    let masked = setup.region.as_ref().map(|keep| {
+        let mut m = obstacles.copy();
+        for j in 0..m.ny {
+            for i in 0..m.nx {
+                if !keep(lo[0] + i as f64 * res, lo[1] + j as f64 * res) {
+                    let c = &mut m.h[j * m.nx + i];
+                    *c = c.max(0.0);
+                }
+            }
+        }
+        m
+    });
     // With a cutout, the slot round the outline is its work and what lies outside it scrap: the
     // rest only works over the part, as far out as its tool's radius.
     let cutout = passes.iter().any(|p| p.op == OpKind::Contour);
@@ -794,6 +813,10 @@ pub fn plan(part: &[Tri], avoid: &[Tri], setup: &Setup, passes: &[Pass]) -> Resu
         };
         let start = path.moves.len();
         let mut skipped = 0;
+        let obstacles = match (p.op, &masked) {
+            (OpKind::Drill | OpKind::Bore | OpKind::Chamfer, _) | (_, None) => &obstacles,
+            (_, Some(m)) => m,
+        };
         // With a cutout, the 2D contour cuts the outline: every other pass stays over the part
         // (its centre over the part's footprint), leaving the stock round it standing. With the
         // stock round the part kept and no contour, the passes cut the slot themselves, 1.5 tools
@@ -1038,7 +1061,7 @@ pub fn plan(part: &[Tri], avoid: &[Tri], setup: &Setup, passes: &[Pass]) -> Resu
                     });
                     let (obstacles, vise) = match &deeper {
                         Some((o, v)) => (o, v),
-                        None => (&obstacles, &vise),
+                        None => (obstacles, &vise),
                     };
                     let ys: Vec<f64> = (0..=(sy / res).ceil() as usize).map(|j| (j as f64 * res).min(sy)).collect();
                     // round the whole outline, however low its widest part lies
@@ -1905,15 +1928,9 @@ pub fn unreached(part: &[Tri], avoid: &[Tri], setup: &Setup, kind: ToolKind, d: 
     missed as f64 / total.max(1) as f64
 }
 
-/// The part turned over front to back inside the stock, for its second side: X stays, Y and Z
-/// mirror, so X/Y zero is again the stock's front-left corner and Z zero its (new) top.
-pub fn flip(tris: &[Tri], stock: [f64; 3]) -> Vec<Tri> {
-    let f = |p: [f64; 3]| [p[0], stock[1] - p[1], -stock[2] - p[2]];
-    tris.iter().map(|t| [f(t[0]), f(t[2]), f(t[1])]).collect()
-}
-
 /// A face of the part as it lies now, to put up for machining.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Face {
     Top,
     Bottom,
@@ -2066,35 +2083,12 @@ pub struct Advice {
     pub two_sided: Option<bool>,
 }
 
-/// Which way up to machine the part, from how it looks along each axis, in order of what
-/// matters most: openings running sideways, which no cutter reaches from the top, go first
-/// with their side up while the stock is still a block; then, two-sided, the flatter end
-/// first, so it sits flat while the other end's detail is cut; one-sided, the face the cutter
-/// reaches the most of from. Empty: it is fine as it lies.
+/// Which way up to machine the part, from how it looks along each axis: two-sided, the flatter
+/// end first, so it sits flat while the other end's detail is cut; one-sided, the face the cutter
+/// reaches the most of from. Empty: it is fine as it lies. Openings running sideways are not
+/// for turning the part: setups of their own cut them (see `setups`).
 pub fn advise(v: &Views, two_sided: bool) -> Vec<Advice> {
-    let mut out = Vec::new();
-    for k in [0, 1] {
-        let a = &v.axes[k];
-        let big: Vec<&(f64, [f64; 3])> = a.openings.iter().filter(|o| o.0 >= 0.8).collect();
-        if let Some(o) = big.first() {
-            // up the end whose other end is flatter to sit on
-            let face = Face::of(k, a.flat_minus >= a.flat_plus);
-            let runs = if k == 0 { "left to right" } else { "front to back" };
-            let n = if big.len() > 1 { format!("{} openings run", big.len()) } else { format!("A {:.1} mm opening runs", o.0) };
-            out.push(Advice {
-                face: Some(face),
-                why: format!(
-                    "{n} {runs} through the part: no cutter reaches {} from the top. Cut {} first with the {} up, as a job of its own while the stock is still a block, then reset the part and do the rest from the top.",
-                    if big.len() > 1 { "them" } else { "it" },
-                    if big.len() > 1 { "them" } else { "it" },
-                    face.name()
-                ),
-                two_sided: None,
-            });
-        }
-    }
-    out.extend(sides(v, two_sided));
-    out
+    sides(v, two_sided).into_iter().collect()
 }
 
 /// Which way up for the top-down work: see [`advise`].
@@ -2629,7 +2623,7 @@ pub(crate) mod tests {
         // cuts reach the floor, but never over the left tab (x 2..11, y 18.5..21.5) below its top
         assert!(moves.iter().any(|m| !m.rapid && m.p[2] < -5.9));
         assert!(!moves.iter().any(|m| !m.rapid && m.p[2] < -4.6 && m.p[0] > 2.0 && m.p[0] < 10.0 && (m.p[1] - 20.0).abs() < 1.5));
-        let f = flip(&block, setup.stock);
+        let f = crate::setups::Frame::of(Face::Bottom, setup.stock).tris(&block);
         assert_eq!(top(&f), Some(0.0));
     }
 
@@ -2701,7 +2695,7 @@ pub(crate) mod tests {
     }
 
     /// A plate with a block on it is fine top up on one side; on two, the flat bottom goes
-    /// first. A square tube along X has an opening that way: its side goes up first.
+    /// first. A square tube along X has an opening that way, which is no reason to turn it.
     #[test]
     fn advises_which_way_up() {
         let mut part = box_tris([0.0, 0.0, -12.0], [40.0, 30.0, -8.0]);
@@ -2720,8 +2714,7 @@ pub(crate) mod tests {
         let v = views(&tube).unwrap();
         assert_eq!(v.axes[0].openings.len(), 1);
         assert!((v.axes[0].openings[0].0 - 2.0 * (36.0 / std::f64::consts::PI).sqrt()).abs() < 0.5);
-        let a = advise(&v, false);
-        assert!(matches!(a[0].face, Some(Face::Left | Face::Right)), "{a:?}");
-        assert!(a[0].why.contains("left to right"));
+        // but turning it is not the answer: a side setup cuts it (see setups)
+        assert!(advise(&v, false).iter().all(|a| !a.why.contains("left to right")));
     }
 }

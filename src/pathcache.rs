@@ -22,8 +22,7 @@ struct Head {
     layers: u32,
     names: Vec<String>,
     warnings: Vec<String>,
-    flip_at: Option<usize>,
-    side_b: Option<usize>,
+    ups: Vec<crate::Up>,
     tabs: Vec<Tri>,
 }
 
@@ -91,14 +90,14 @@ fn load_in(dir: &Path, key: &str) -> Option<Sliced> {
     if moves.iter().any(|m| m.pass >= head.passes.len()) {
         return None;
     }
-    Some(Sliced { moves, passes: head.passes, layers: head.layers, split, m6, warnings: head.warnings, flip_at: head.flip_at, side_b: head.side_b, tabs: head.tabs })
+    Some(Sliced { moves, passes: head.passes, layers: head.layers, split, m6, warnings: head.warnings, ups: head.ups, tabs: head.tabs })
 }
 
 fn write(path: &Path, key: &str, s: &Sliced) -> std::io::Result<()> {
     let mut f = std::io::BufWriter::new(std::fs::File::create(path)?);
     f.write_all(MAGIC)?;
     put(&mut f, key.as_bytes())?;
-    let head = Head { passes: s.passes.clone(), layers: s.layers, names: s.split.iter().map(|p| p.0.clone()).collect(), warnings: s.warnings.clone(), flip_at: s.flip_at, side_b: s.side_b, tabs: s.tabs.clone() };
+    let head = Head { passes: s.passes.clone(), layers: s.layers, names: s.split.iter().map(|p| p.0.clone()).collect(), warnings: s.warnings.clone(), ups: s.ups.clone(), tabs: s.tabs.clone() };
     put(&mut f, &serde_json::to_vec(&head).map_err(std::io::Error::other)?)?;
     for (_, g) in &s.split {
         put(&mut f, g.as_bytes())?;
@@ -167,8 +166,7 @@ mod tests {
             split: vec![("T1".into(), "G1X1\n".into()), ("T2".into(), "G1X2\n".into())],
             m6: "T1 M6\nG1X1\nT2 M6\nG1X2\n".into(),
             warnings: vec!["a warning".into()],
-            flip_at: Some(1),
-            side_b: Some(1),
+            ups: vec![crate::Up { face: crate::cam::Face::Left, moves: 0, program: 0 }, crate::Up { face: crate::cam::Face::Top, moves: 1, program: 1 }],
             tabs: vec![[[0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]],
         }
     }
@@ -184,7 +182,7 @@ mod tests {
         let back = load_in(&dir, "job one").expect("not read back");
         assert_eq!(back.moves, s.moves);
         assert_eq!(back.passes, s.passes);
-        assert_eq!((back.layers, back.flip_at, back.side_b), (7, Some(1), Some(1)));
+        assert_eq!((back.layers, &back.ups), (7, &s.ups));
         assert_eq!((back.split, back.m6, back.warnings, back.tabs), (s.split.clone(), s.m6.clone(), s.warnings.clone(), s.tabs.clone()));
         assert!(load_in(&dir, "job two").is_none(), "another job's key found toolpaths");
         for k in 0..KEEP + 3 {

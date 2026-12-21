@@ -747,8 +747,8 @@ impl App {
             (None, Some(s)) if self.next_program < s.split.len() => {
                 let (tool, g) = &s.split[self.next_program];
                 let n = self.next_program + 1;
-                if s.flip_at == Some(self.next_program) {
-                    ui.colored_label(theme::warn(), format!("Side B: turn the part over front to back, then re-zero (index) X/Y on the front-left corner and Z on the new top; put in {tool}."));
+                if let Some((k, u)) = s.ups.iter().enumerate().skip(1).find(|(_, u)| u.program == self.next_program) {
+                    ui.colored_label(theme::warn(), format!("Setup {}, {}: {} Re-zero (index) X/Y on the stock's front-left corner as it now sits and Z on its top; put in {tool}.", k + 1, u.face.title().to_lowercase(), u.face.how()));
                 } else if n > 1 {
                     ui.colored_label(theme::warn(), format!("Tool change: put in {tool}, then zero Z."));
                 } else {
