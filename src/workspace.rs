@@ -30,7 +30,7 @@ impl App {
     pub(crate) fn top_bar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             if theme::icon_button(ui, Icon::Home, "Home").clicked() {
-                self.tab = Tab::Home;
+                (self.tab, self.overview) = (Tab::Home, false);
             }
             ui.menu_button("File", |ui| {
                 if ui.button("Start a job…").clicked() {
@@ -69,7 +69,7 @@ impl App {
                 let text = egui::RichText::new(name).strong().color(if on { theme::on_accent() } else { theme::ink() });
                 let b = egui::Button::new(text).fill(if on { theme::accent() } else { Color32::TRANSPARENT }).min_size(vec2(90.0, 26.0));
                 if ui.add(b).clicked() {
-                    self.tab = tab;
+                    (self.tab, self.overview) = (tab, false);
                     self.dirty = true;
                 }
             }
@@ -78,7 +78,8 @@ impl App {
             ui.label(egui::RichText::new(title).color(theme::muted()));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if theme::icon_button(ui, Icon::Gear, "Settings").clicked() {
-                    self.tab = if self.tab == Tab::Settings { Tab::Cam } else { Tab::Settings };
+                    self.tab = if self.tab == Tab::Settings && !self.overview { Tab::Cam } else { Tab::Settings };
+                    self.overview = false;
                 }
                 let errors = self.log.iter().filter(|l| l.1 == crate::Level::Error).count();
                 let r = theme::icon_button(ui, Icon::Log, if errors > 0 { "Log (has errors)" } else { "Log" });
@@ -96,10 +97,13 @@ impl App {
                 }
                 ui.separator();
                 let names: Vec<String> = self.machines.iter().map(|m| m.name.clone()).collect();
-                egui::ComboBox::from_id_salt("machine").selected_text(&names[self.current]).width(150.0).show_ui(ui, |ui| {
-                    for (i, n) in names.iter().enumerate() {
-                        ui.selectable_value(&mut self.current, i, n);
-                    }
+                // this job's machine: not while connected to it
+                ui.add_enabled_ui(self.link.is_none() && self.gwatch.is_none(), |ui| {
+                    egui::ComboBox::from_id_salt("machine").selected_text(&names[self.current]).width(150.0).show_ui(ui, |ui| {
+                        for (i, n) in names.iter().enumerate() {
+                            ui.selectable_value(&mut self.current, i, n);
+                        }
+                    });
                 });
                 let (dot, state) = match &self.link {
                     Some(l) => {

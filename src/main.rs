@@ -9,6 +9,7 @@ mod camera;
 mod device;
 mod home;
 mod io;
+mod jobs;
 mod library;
 mod mcp;
 mod pathcache;
@@ -921,6 +922,29 @@ pub(crate) fn recovery_file() -> std::path::PathBuf {
     tools::dir().with_file_name("recovery.scjob")
 }
 
+/// Another tab's auto-save file, for a job without a file of its own.
+pub(crate) fn recovery_file_n(n: usize) -> std::path::PathBuf {
+    tools::dir().with_file_name(format!("recovery-{n}.scjob"))
+}
+
+/// Every auto-saved job some session left without a file of its own.
+pub(crate) fn recovery_files() -> Vec<std::path::PathBuf> {
+    let mut found: Vec<std::path::PathBuf> = std::fs::read_dir(tools::dir().parent().unwrap_or(Path::new(".")))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("recovery") && n.ends_with(".scjob")))
+        .collect();
+    found.sort();
+    found
+}
+
+/// Stock for a job before a part sets it.
+pub(crate) fn default_stock() -> Stock {
+    Stock { size: [100.0, 100.0, 20.0], part_at: [5.0, 5.0, 0.0], jaws: Vec::new(), grip: 5.0, jaw_thickness: 15.0, jaw_overhang: 20.0, safe_z: 5.0, res: 0.2, centred: true, keep_outside: true, vise_gap: 3.0, force_through: false }
+}
+
 /// Writes through a temporary file, so a crash mid-write never leaves a half-written job.
 fn write_whole(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
@@ -945,6 +969,8 @@ pub(crate) struct App {
     model_path: Option<std::path::PathBuf>,
     /// The job file this was opened from or saved to.
     project_path: Option<std::path::PathBuf>,
+    /// Where the job auto-saves while it has no file of its own: each tab its own.
+    recovery: std::path::PathBuf,
     /// The vise or fixture, and the vise files used before.
     holder: Option<Holder>,
     vises: Vec<std::path::PathBuf>,
@@ -1041,6 +1067,17 @@ pub(crate) struct App {
     drag: Option<(usize, [f64; 3])>,
     xf_in: workspace::XfInput,
     dev: device::DevState,
+    /// The job tabs: each behind holds its job, the one in front (`front`) None, its job being
+    /// in the fields above.
+    jobs: Vec<Option<jobs::Job>>,
+    front: usize,
+    /// A tab to close once the user says so: its job is connected to a machine.
+    closing: Option<usize>,
+    /// Quitting asked while jobs are connected: the question is open; the answer was to quit.
+    quitting: bool,
+    quit_ok: bool,
+    /// Every job at once, in place of the job in front's page.
+    overview: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -1076,11 +1113,12 @@ impl Default for App {
             saved: Vec::new(),
             material: String::new(),
             ops: Vec::new(),
-            stock: Stock { size: [100.0, 100.0, 20.0], part_at: [5.0, 5.0, 0.0], jaws: Vec::new(), grip: 5.0, jaw_thickness: 15.0, jaw_overhang: 20.0, safe_z: 5.0, res: 0.2, centred: true, keep_outside: true, vise_gap: 3.0, force_through: false },
+            stock: default_stock(),
             model: None,
             holder: None,
             model_path: None,
             project_path: None,
+            recovery: recovery_file(),
             vises: std::fs::read(vises_file()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default(),
             placing_jaws: false,
             vise_hl: None,
@@ -1148,6 +1186,12 @@ impl Default for App {
             drag: None,
             xf_in: workspace::XfInput::default(),
             dev: device::DevState::default(),
+            jobs: vec![None],
+            front: 0,
+            closing: None,
+            quitting: false,
+            quit_ok: false,
+            overview: false,
         }
     }
 }
@@ -1188,47 +1232,9 @@ impl eframe::App for App {
         }
         self.drive_space_mouse(ui.ctx());
         self.sync_machines();
-        if let Some(rx) = &self.slicing {
-            match rx.try_recv() {
-                Ok(Ok(s)) => {
-                    let (cut, _, min) = cam::stats(&s.moves, &s.passes, self.machine().rapid_rate);
-                    self.say(Level::Info, format!("toolpaths generated: {} tool runs, cutting {:.1} m, about {:.0} min", s.split.len(), cut / 1000.0, min.ceil()));
-                    for w in s.warnings.clone() {
-                        self.say(Level::Warning, w);
-                    }
-                    // kept for the next time the job is opened, unless it changes first
-                    if let Some(key) = self.slicing_key.take() {
-                        let s = s.clone();
-                        std::thread::spawn(move || {
-                            if let Err(e) = pathcache::save(&key, &s) {
-                                eprintln!("could not keep the toolpaths: {e}");
-                            }
-                        });
-                    }
-                    self.show_toolpaths(s);
-                }
-                Ok(Err(e)) => (self.error, self.slicing) = (Some(e), None),
-                Err(std::sync::mpsc::TryRecvError::Empty) => {
-                    let (done, what) = self.progress.lock().map(|p| (p.done, p.what.clone())).unwrap_or_default();
-                    egui::Modal::new(egui::Id::unique("slicing")).show(ui.ctx(), |ui| {
-                        ui.set_width(420.0);
-                        ui.heading("Calculating toolpaths");
-                        ui.add(egui::ProgressBar::new(done).show_percentage());
-                        ui.label(what);
-                        if ui.button("Stop").clicked() {
-                            if let Ok(mut p) = self.progress.lock() {
-                                p.stop = true; // the calculating thread ends at its next step
-                            }
-                            self.slicing = None;
-                            self.note = Some("calculating stopped".into());
-                        }
-                    });
-                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
-                }
-                Err(_) => (self.error, self.slicing) = (Some("calculating failed".into()), None),
-            }
-        }
-        self.poll_loading(ui.ctx());
+        self.poll_slicing(ui.ctx(), true);
+        self.poll_loading(ui.ctx(), true);
+        self.tabs_behind(ui.ctx());
         if self.playing
             && let Some(s) = &self.sliced
         {
@@ -1266,30 +1272,12 @@ impl eframe::App for App {
         if self.link.is_some() || self.gwatch.is_some() || self.dev.stream.is_some() || self.dev.busy.is_some() {
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(80));
         }
-        // A job's errors, alarms, holds and stops, with the line they hit.
-        let mut alerts = Vec::new();
-        if let Some(l) = &self.link
-            && let Ok(mut m) = l.machine.lock()
-        {
-            alerts.append(&mut m.alerts);
-        }
-        if let Some(w) = &self.gwatch
-            && let Ok(mut g) = w.state.lock()
-        {
-            alerts.append(&mut g.alerts);
-        }
-        for a in alerts {
-            self.say(Level::Warning, a);
-        }
-        // Errors and notes set anywhere land in the log.
-        if let Some(e) = self.error.take() {
-            self.say(Level::Error, e);
-        }
-        if let Some(n) = self.note.take() {
-            self.say(Level::Info, n);
-        }
+        self.poll_alerts();
+        self.drain_messages();
         let bar_frame = egui::Frame::new().fill(theme::panel()).inner_margin(egui::Margin::symmetric(8, 4)).stroke(egui::Stroke::new(1.0, theme::line()));
         Panel::top("bar").frame(bar_frame).show(ui, |ui| self.top_bar(ui));
+        let tabs_frame = egui::Frame::new().fill(theme::panel()).inner_margin(egui::Margin::symmetric(8, 3));
+        Panel::top("job tabs").frame(tabs_frame).show(ui, |ui| self.job_tabs(ui));
         match self.log_mode {
             LogMode::Docked => {
                 Panel::bottom("log").resizable(true).default_size(160.0).show(ui, |ui| self.log_ui(ui));
@@ -1310,9 +1298,14 @@ impl eframe::App for App {
         self.tools_window(&ctx);
         self.export_window(&ctx);
         self.turn_over_window(&ctx);
+        self.close_window(&ctx);
+        self.quit_guard(&ctx);
         self.new_project_window(&ctx);
         self.picker_window(&ctx);
         match self.tab {
+            _ if self.overview => {
+                CentralPanel::default().show(ui, |ui| self.overview_page(ui));
+            }
             Tab::Home => self.home(ui),
             Tab::Cam => {
                 Panel::bottom("status").exact_size(24.0).show(ui, |ui| self.status_bar(ui));
@@ -1329,6 +1322,79 @@ impl eframe::App for App {
 }
 
 impl App {
+    /// The toolpaths being calculated: done, or a window saying how far (`front`: the job in
+    /// front; a tab behind just finishes).
+    fn poll_slicing(&mut self, ctx: &egui::Context, front: bool) {
+        let Some(rx) = &self.slicing else { return };
+        match rx.try_recv() {
+            Ok(Ok(s)) => {
+                let (cut, _, min) = cam::stats(&s.moves, &s.passes, self.machine().rapid_rate);
+                self.say(Level::Info, format!("toolpaths generated: {} tool runs, cutting {:.1} m, about {:.0} min", s.split.len(), cut / 1000.0, min.ceil()));
+                for w in s.warnings.clone() {
+                    self.say(Level::Warning, w);
+                }
+                // kept for the next time the job is opened, unless it changes first
+                if let Some(key) = self.slicing_key.take() {
+                    let s = s.clone();
+                    std::thread::spawn(move || {
+                        if let Err(e) = pathcache::save(&key, &s) {
+                            eprintln!("could not keep the toolpaths: {e}");
+                        }
+                    });
+                }
+                self.show_toolpaths(s);
+            }
+            Ok(Err(e)) => (self.error, self.slicing) = (Some(e), None),
+            Err(std::sync::mpsc::TryRecvError::Empty) if front => {
+                let (done, what) = self.progress.lock().map(|p| (p.done, p.what.clone())).unwrap_or_default();
+                egui::Modal::new(egui::Id::unique("slicing")).show(ctx, |ui| {
+                    ui.set_width(420.0);
+                    ui.heading("Calculating toolpaths");
+                    ui.add(egui::ProgressBar::new(done).show_percentage());
+                    ui.label(what);
+                    if ui.button("Stop").clicked() {
+                        if let Ok(mut p) = self.progress.lock() {
+                            p.stop = true; // the calculating thread ends at its next step
+                        }
+                        self.slicing = None;
+                        self.note = Some("calculating stopped".into());
+                    }
+                });
+                ctx.request_repaint_after(std::time::Duration::from_millis(100));
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            Err(_) => (self.error, self.slicing) = (Some("calculating failed".into()), None),
+        }
+    }
+
+    /// A job's errors, alarms, holds and stops from its machine, with the line they hit.
+    fn poll_alerts(&mut self) {
+        let mut alerts = Vec::new();
+        if let Some(l) = &self.link
+            && let Ok(mut m) = l.machine.lock()
+        {
+            alerts.append(&mut m.alerts);
+        }
+        if let Some(w) = &self.gwatch
+            && let Ok(mut g) = w.state.lock()
+        {
+            alerts.append(&mut g.alerts);
+        }
+        for a in alerts {
+            self.say(Level::Warning, a);
+        }
+    }
+
+    /// Errors and notes set anywhere land in the log.
+    fn drain_messages(&mut self) {
+        if let Some(e) = self.error.take() {
+            self.say(Level::Error, e);
+        }
+        if let Some(n) = self.note.take() {
+            self.say(Level::Info, n);
+        }
+    }
+
     fn machine(&self) -> &Machine {
         &self.machines[self.current]
     }
@@ -1340,12 +1406,14 @@ impl App {
             return;
         }
         let name = self.machine().name.clone();
+        let names: Vec<String> = self.machines.iter().map(|m| m.name.clone()).collect();
         let mut all = tools::load_all();
         if all.is_empty() {
             all.push(Machine::new("My CNC"));
         }
         self.current = all.iter().position(|m| m.name == name).unwrap_or(0);
         self.machines = all;
+        self.reindex_jobs(&names);
         self.saved = serde_json::to_vec(self.machine()).unwrap_or_default();
         self.library = tools::library();
         self.saved_lib = serde_json::to_vec(&self.library).unwrap_or_default();
@@ -1564,8 +1632,8 @@ impl App {
         self.project_path = Some(path.into());
         self.remember(path);
         // it has a file of its own now: nothing left to recover
-        if self.autosaved.is_some() || recovery_file().exists() {
-            let _ = std::fs::remove_file(recovery_file());
+        if self.autosaved.is_some() || self.recovery.exists() {
+            let _ = std::fs::remove_file(&self.recovery);
         }
         self.autosaved = Some(json);
         Ok(())
@@ -1586,7 +1654,7 @@ impl App {
         if self.autosaved.as_ref() == Some(&json) {
             return;
         }
-        let path = self.project_path.clone().unwrap_or_else(recovery_file);
+        let path = self.project_path.clone().unwrap_or_else(|| self.recovery.clone());
         match write_whole(&path, &json) {
             Ok(()) => {
                 (self.autosaved, self.autosaved_at, self.autosave_failed) = (Some(json), Some(std::time::Instant::now()), false);
@@ -1599,10 +1667,12 @@ impl App {
         }
     }
 
-    /// Opens the auto-saved job that never got a file of its own. It stays without one: saving
-    /// asks where.
-    pub(crate) fn recover(&mut self) {
-        self.start_loading(&recovery_file(), true);
+    /// Opens an auto-saved job that never got a file of its own, in a tab of its own if the one
+    /// in front has a job. It stays without a file (saving asks where), auto-saving where it was.
+    pub(crate) fn recover(&mut self, path: &Path) {
+        self.spare_tab();
+        self.recovery = path.into();
+        self.start_loading(path, true);
     }
 
     /// Save to the job's own file, or ask where.
@@ -1629,6 +1699,7 @@ impl App {
     }
 
     fn open_project(&mut self, path: &Path) {
+        self.spare_tab();
         self.start_loading(path, false);
     }
 
@@ -1652,8 +1723,9 @@ impl App {
         self.loading = Some(Loading { rx, name: if recover { "the recovered job".into() } else { name }, step, recover, path: path.into() });
     }
 
-    /// The loading window, and the job once it is read.
-    fn poll_loading(&mut self, ctx: &egui::Context) {
+    /// The loading window, and the job once it is read (`front`: the job in front; a tab behind
+    /// just finishes).
+    fn poll_loading(&mut self, ctx: &egui::Context, front: bool) {
         let Some(l) = &self.loading else { return };
         match l.rx.try_recv() {
             Ok(Ok(job)) => {
@@ -1661,6 +1733,7 @@ impl App {
                 self.finish_loading(l, job);
             }
             Ok(Err(e)) => (self.error, self.loading) = (Some(e), None),
+            Err(std::sync::mpsc::TryRecvError::Empty) if !front => {}
             Err(std::sync::mpsc::TryRecvError::Empty) => {
                 let (n, what) = l.step.lock().map(|s| s.clone()).unwrap_or_default();
                 let name = l.name.clone();
