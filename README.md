@@ -17,7 +17,7 @@ Installers are on the [Releases](https://github.com/xorl/slicercam/releases) pag
 - **Prepare:** place, turn, scale, mirror and array the part. Set the stock, and hold it in simple vise jaws or your own vise model.
 - **Cutting steps:** facing, roughing, wall contours, 3D finishing, drilling, helical boring, countersinks and a cutout with tabs. Auto plan picks them from the part and the tools you have.
 - **Roughing in rings,** one stepover at a time, climb milling. Each pocket is cut to its floor before moving on, and the feed slows where the tool meets extra material.
-- **Two-sided jobs:** cut the top, turn the part over, cut the bottom. It suggests which way up to start.
+- **Setups:** a scan finds holes and openings running sideways through the part and cuts them first, with a side of the stock up, while it is still a block; then the top, and the bottom for two-sided jobs. Holes too long for your tools are cut from both ends. You can reorder, add or drop setups and their steps; the preview turns the stock between them, and the job pauses (M0) so you can re-zero.
 - **Tool and material libraries,** with imports from Fusion 360 and CamCraft tool libraries.
 - **Preview:** a stock-removal simulation with a warning when a rapid would hit stock.
 - **G-code** for GRBL 1.1 and FluidNC, with arcs: one file with `M6` tool changes (for gSender), or one file per tool.

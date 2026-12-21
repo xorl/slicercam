@@ -402,7 +402,7 @@ impl App {
             if let Some(sim) = &mut self.sim
                 && sim.applied != target
             {
-                sim.advance(&s.moves, &s.passes, s.side_b, target);
+                sim.advance(&s.moves, &s.passes, &s.ups, target);
                 self.dirty = true;
             }
         }

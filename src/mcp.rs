@@ -109,6 +109,7 @@ fn catalog() -> Value {
             "tabs": {"description": "Hold the part where the cut sets it free. true: tabs sized to the part. Or {style: tabs|skin, per_side, width, height}: skin leaves a thin layer (height, default 0.3 mm) over the stock bottom instead.", "oneOf": [{"type": "boolean"}, {"type": "object", "properties": {"style": {"type": "string", "enum": ["tabs", "skin"]}, "per_side": {"type": "integer", "minimum": 1}, "width": {"type": "number"}, "height": {"type": "number"}}}]},
             "force_through": {"type": "boolean", "description": "Cut through the stock (and add tabs) even when no jaws or vise hold it up off the spoilboard; otherwise 0.3 mm is left over the stock bottom and a 2D contour stops at the part's bottom."},
             "two_sided": {"type": "boolean", "description": "Cut to the part's middle, turn it over front to back (M0 pause, or a separate set of files), cut the rest."},
+            "side_setups": {"type": "boolean", "description": "Scan the part for holes and openings running sideways right through it, and cut them first, each side as a setup of its own (stock stood on end, M0 pause between setups), with drills or end mills chosen from the machine's tools; then the top (and bottom)."},
         }}},
     ])
 }
@@ -258,7 +259,25 @@ fn slice(a: &Value) -> Result<String, String> {
         Some(Value::Bool(true)) => Some(cam::TabOpts::default()),
         Some(o) => Some(parse(o.clone(), "tabs")?),
     };
-    let sliced = crate::slice_job(&part, &avoid, &setup, passes, &model.name, tabs, flag("two_sided"))?;
+    let mut notes = notes;
+    let mut sides = Vec::new();
+    if flag("side_setups") {
+        let (stages, found) = crate::setups::propose(&part, stock.size, &m, material, stock.res);
+        notes.extend(found);
+        for st in &stages {
+            notes.push(format!("{}: {}", st.face.title(), st.why));
+            if st.ops.is_empty() {
+                continue;
+            }
+            let dims = crate::setups::Frame::of(st.face, stock.size).dims;
+            let mut avoid = crate::Stock { size: dims, ..stock.clone() }.jaw_tris();
+            if let Some(s) = &model.setup {
+                avoid.extend(s.holder.work(dims));
+            }
+            sides.push(crate::setups::prepare(st, &part, &setup, avoid, tools::resolve(&m, material, &st.ops)?));
+        }
+    }
+    let sliced = crate::slice_job(&part, &avoid, &setup, passes, &model.name, tabs, flag("two_sided"), sides)?;
     let out = s("out")?;
     let written = if a.get("tool_changes").and_then(Value::as_str) == Some("split") {
         let stem = out.trim_end_matches(".nc");
@@ -285,7 +304,7 @@ fn slice(a: &Value) -> Result<String, String> {
         min.ceil(),
         order.join(" → ")
     ) + notes.iter().chain(&sliced.warnings).map(|n| format!("\n- {n}")).collect::<String>().as_str()
-        + if sliced.flip_at.is_some() { "\nTwo-sided: turn the part over front to back at the M0 pause (or between the side A and side B files)." } else { "" })
+        + sliced.ups.iter().enumerate().skip(1).map(|(k, u)| format!("\nSetup {}, {}: {} Re-zero X/Y and Z at the M0 pause (or between its files).", k + 1, u.face.title().to_lowercase(), u.face.how())).collect::<String>().as_str())
 }
 
 #[cfg(test)]

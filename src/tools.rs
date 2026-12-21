@@ -279,6 +279,53 @@ pub fn resolve(m: &Machine, material: &str, ops: &[Op]) -> Result<Vec<Pass>, Str
 /// a flat over the floors; and, when the part goes through the stock, cut it out round its
 /// outline. A tool is only picked when its data for the material is complete. Also: notes on what
 /// was chosen and why.
+/// `t`'s cutting data for `op` in `material`, if complete enough to use: it can enter material,
+/// reaches `depth`, and has the feeds and steps (a stepover too if `stepover`) on `m`.
+fn ready<'a>(m: &Machine, material: &str, depth: f64, t: &'a Tool, op: OpKind, stepover: bool) -> Option<&'a Cutting> {
+    let r = t.cutting_for(material, op)?;
+    let enters = matches!(t.kind, ToolKind::Drill | ToolKind::Chamfer) || t.center_cutting == Some(true) || r.ramp_angle.is_some();
+    let fits = t.flute_len.is_none_or(|l| l >= depth);
+    let full = r.feed > 0.0 && r.rpm > 0.0 && r.rpm <= m.max_rpm && r.plunge.is_some() && r.step_down.is_some() && (!stepover || r.stepover.is_some());
+    (enters && fits && full && t.diameter > 0.0).then_some(r)
+}
+
+/// Steps for a side setup cutting openings `depth` deep: each round one (`round`, diameters)
+/// drilled with a drill its size, else bored with the biggest flat end mill that fits it; each
+/// other one (`other`, the widest tool each takes) roughed out with the biggest flat that fits
+/// it, a bigger tool first. Also what nothing can cut.
+pub fn side_ops(m: &Machine, material: &str, depth: f64, round: &[f64], other: &[f64]) -> (Vec<Op>, Vec<String>) {
+    let mut flats: Vec<&Tool> = m.tools.iter().filter(|t| t.kind == ToolKind::Flat).collect();
+    flats.sort_by(|a, b| b.diameter.total_cmp(&a.diameter));
+    let drills: Vec<&Tool> = m.tools.iter().filter(|t| t.kind == ToolKind::Drill && ready(m, material, depth, t, OpKind::Drill, false).is_some()).collect();
+    let (mut drill, mut bore, mut rough, mut notes) = (Vec::<&Tool>::new(), Vec::<&Tool>::new(), Vec::<&Tool>::new(), Vec::new());
+    fn add<'a>(v: &mut Vec<&'a Tool>, t: &'a Tool) {
+        if !v.iter().any(|u| u.name == t.name) {
+            v.push(t);
+        }
+    }
+    let long = |op| if flats.iter().any(|t| t.flute_len.is_some_and(|l| l < depth) && ready(m, material, 0.0, t, op, true).is_some()) { format!(" (none reaches {depth:.1} mm deep)") } else { String::new() };
+    for &d in round {
+        if let Some(t) = drills.iter().find(|t| (t.diameter - d).abs() <= 0.05) {
+            add(&mut drill, t);
+        } else if let Some(t) = flats.iter().find(|t| t.diameter + 0.1 <= d && ready(m, material, depth, t, OpKind::Bore, true).is_some()) {
+            add(&mut bore, t);
+        } else {
+            notes.push(format!("no drill or end mill for the {d:.2} mm hole{}", long(OpKind::Bore)));
+        }
+    }
+    for &w in other {
+        match flats.iter().find(|t| t.diameter <= w && ready(m, material, depth, t, OpKind::Rough, true).is_some()) {
+            Some(t) => add(&mut rough, t),
+            None => notes.push(format!("no end mill fits an opening {w:.2} mm across{}", long(OpKind::Rough))),
+        }
+    }
+    rough.sort_by(|a, b| b.diameter.total_cmp(&a.diameter));
+    bore.sort_by(|a, b| b.diameter.total_cmp(&a.diameter));
+    let op = |kind, t: &&Tool| Op { leave: 0.0, ..Op::new(kind, &t.name) };
+    let ops = drill.iter().map(|t| op(OpKind::Drill, t)).chain(bore.iter().map(|t| op(OpKind::Bore, t))).chain(rough.iter().map(|t| op(OpKind::Rough, t))).collect();
+    (ops, notes)
+}
+
 pub fn auto_ops(m: &Machine, material: &str, part: &[Tri], avoid: &[Tri], setup: &Setup) -> Result<(Vec<Op>, Vec<String>), String> {
     let known = m.materials();
     let listed = if known.is_empty() { "none yet: add cutting data in the tool library".to_string() } else { known.join(", ") };
@@ -290,13 +337,6 @@ pub fn auto_ops(m: &Machine, material: &str, part: &[Tri], avoid: &[Tri], setup:
     }
     let depth = -setup.floor;
     let part_top = cam::top(part).unwrap_or(0.0);
-    fn ready<'a>(m: &Machine, material: &str, depth: f64, t: &'a Tool, op: OpKind, stepover: bool) -> Option<&'a Cutting> {
-        let r = t.cutting_for(material, op)?;
-        let enters = matches!(t.kind, ToolKind::Drill | ToolKind::Chamfer) || t.center_cutting == Some(true) || r.ramp_angle.is_some();
-        let fits = t.flute_len.is_none_or(|l| l >= depth);
-        let full = r.feed > 0.0 && r.rpm > 0.0 && r.rpm <= m.max_rpm && r.plunge.is_some() && r.step_down.is_some() && (!stepover || r.stepover.is_some());
-        (enters && fits && full && t.diameter > 0.0).then_some(r)
-    }
     let ready_to = |d, t, op, stepover| ready(m, material, d, t, op, stepover);
     let ready = |t, op, stepover| ready(m, material, depth, t, op, stepover);
     fn by_size(mut v: Vec<&Tool>) -> Vec<&Tool> {

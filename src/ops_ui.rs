@@ -1,6 +1,7 @@
 //! Operations: the list in the right panel, the path-type picker and the operation editor.
 
-use crate::cam::{Op, OpKind, Rows, TabStyle, ToolKind};
+use crate::cam::{Face, Op, OpKind, Rows, TabStyle, ToolKind};
+use crate::setups::Stage;
 use crate::theme::{self, Icon};
 use crate::{App, num, op_label, opt, tools};
 use egui::{Color32, Rect, Stroke, vec2};
@@ -133,6 +134,119 @@ impl App {
         }
     }
 
+    /// The setups in order: side setups the scan found (or added by hand) with their own steps,
+    /// each to move, drop or change, then the top and (two-sided) the bottom.
+    fn setups_ui(&mut self, ui: &mut egui::Ui) {
+        if self.model.is_none() {
+            return;
+        }
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.strong("Setups");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let free: Vec<Face> = [Face::Left, Face::Right, Face::Front, Face::Back].into_iter().filter(|f| !self.setups.iter().any(|s| s.face == *f)).collect();
+                if !free.is_empty() {
+                    ui.menu_button("Add", |ui| {
+                        for f in free {
+                            if ui.button(f.title()).clicked() {
+                                self.setups.push(Stage { face: f, ops: Vec::new(), why: "Added by hand.".into(), depth: None });
+                                ui.close();
+                            }
+                        }
+                    })
+                    .response
+                    .on_hover_text("A setup with another face of the stock up, cut before the top");
+                }
+                if ui.small_button("Scan for side holes").on_hover_text("Find holes and openings running sideways through the part, and set up a side for each way they run").clicked() {
+                    let notes = self.scan_sides();
+                    if self.setups.is_empty() {
+                        self.note = Some("nothing runs sideways right through the part: the top (and bottom) reach it all".into());
+                    }
+                    self.auto_notes = notes;
+                }
+            });
+        });
+        let machine = self.kit();
+        let (mut remove, mut swap, mut changed) = (None, None, false);
+        let n = self.setups.len();
+        for (i, st) in self.setups.iter_mut().enumerate() {
+            egui::Frame::new().fill(theme::panel()).stroke(Stroke::new(1.0, theme::line())).corner_radius(8.0).inner_margin(8.0).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.strong(format!("{} {}", i + 1, st.face.title()));
+                    let mut part_way = st.depth.is_some();
+                    if ui.checkbox(&mut part_way, "Part way").on_hover_text("Cut only this deep from this face, to meet the opposite side's setup; unticked, right through").changed() {
+                        st.depth = part_way.then_some(10.0);
+                        changed = true;
+                    }
+                    if let Some(d) = &mut st.depth {
+                        changed |= ui.add(egui::DragValue::new(d).range(0.5..=500.0).speed(0.1).suffix(" mm")).changed();
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if theme::icon_button(ui, Icon::Trash, "Drop this setup").clicked() {
+                            remove = Some(i);
+                        }
+                        if i + 1 < n && ui.small_button("v").on_hover_text("Later").clicked() {
+                            swap = Some(i);
+                        }
+                        if i > 0 && ui.small_button("^").on_hover_text("Sooner").clicked() {
+                            swap = Some(i - 1);
+                        }
+                    });
+                });
+                if !st.why.is_empty() {
+                    ui.small(&st.why);
+                }
+                let mut drop = None;
+                for (k, op) in st.ops.iter_mut().enumerate() {
+                    ui.horizontal(|ui| {
+                        changed |= ui.checkbox(&mut op.enabled, "").on_hover_text("Cut this step").changed();
+                        ui.label(op_label(op.kind));
+                        egui::ComboBox::from_id_salt(("side tool", i, k)).selected_text(&op.tool).width(140.0).show_ui(ui, |ui| {
+                            for t in machine.tools.iter().filter(|t| fits(op.kind, t.kind)) {
+                                changed |= ui.selectable_value(&mut op.tool, t.name.clone(), format!("{} · Ø{:.3}", t.name, t.diameter)).changed();
+                            }
+                        });
+                        if theme::icon_button(ui, Icon::Trash, "Delete").clicked() {
+                            drop = Some(k);
+                        }
+                    });
+                }
+                if let Some(k) = drop {
+                    st.ops.remove(k);
+                    changed = true;
+                }
+                if st.ops.is_empty() {
+                    ui.weak("No steps: nothing is cut in this setup.");
+                }
+                ui.horizontal(|ui| {
+                    for kind in [OpKind::Drill, OpKind::Bore, OpKind::Rough] {
+                        let first = machine.tools.iter().find(|t| fits(kind, t.kind));
+                        if ui.add_enabled(first.is_some(), egui::Button::new(format!("+ {}", op_label(kind))).small()).clicked()
+                            && let Some(t) = first
+                        {
+                            st.ops.push(Op { leave: 0.0, ..Op::new(kind, &t.name) });
+                            changed = true;
+                        }
+                    }
+                });
+            });
+        }
+        if let Some(i) = remove {
+            self.setups.remove(i);
+            changed = true;
+        }
+        if let Some(i) = swap {
+            self.setups.swap(i, i + 1);
+            changed = true;
+        }
+        let top = self.setups.len() + 1;
+        ui.small(if self.two_sided { format!("{top} Top up, then {} Bottom up: the cutting steps below.", top + 1) } else { format!("{top} Top up: the cutting steps below.") });
+        if changed {
+            self.dirty = true;
+        }
+    }
+
     pub(crate) fn operations_ui(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             theme::draw(ui.painter(), Rect::from_min_size(ui.cursor().min + vec2(0.0, 2.0), vec2(18.0, 18.0)), Icon::Pocket, theme::accent());
@@ -158,6 +272,7 @@ impl App {
         if self.two_sided {
             ui.small("Half-way through, you turn the part over front to back and zero X/Y on the same corner again.");
         }
+        self.setups_ui(ui);
         self.orientation_ui(ui);
         let tool_names: Vec<String> = self.kit().tools.iter().map(|t| t.name.clone()).collect();
         if tool_names.is_empty() {
