@@ -72,48 +72,48 @@ pub const THEMES: &[(&str, &str, Palette)] = &[
         Palette { dark: true, panel: hex(0x1d2126), field: hex(0x15181c), widget: hex(0x2a2f37), hover: hex(0x343a44), line: hex(0x333943), ink: hex(0xdfe4ea), muted: hex(0x8e98a5), accent: hex(0x3ad1c5), accent_soft: hex(0x1d3e3d), on_accent: hex(0x10201f), ok: hex(0x3cc878), warn: hex(0xe0a030), err: hex(0xe86060), view_top: hex(0x2e333b), view_bottom: hex(0x16191e) },
     ),
     (
-        "tokyonight",
-        "Tokyo Night",
+        "midnight",
+        "Midnight",
         Palette { dark: true, panel: hex(0x1a1b26), field: hex(0x16161e), widget: hex(0x292e42), hover: hex(0x343a55), line: hex(0x414868), ink: hex(0xc0caf5), muted: hex(0x8089b3), accent: hex(0x7aa2f7), accent_soft: hex(0x283457), on_accent: hex(0x1a1b26), ok: hex(0x9ece6a), warn: hex(0xe0af68), err: hex(0xf7768e), view_top: hex(0x24283b), view_bottom: hex(0x16161e) },
     ),
     (
-        "tokyonight-day",
-        "Tokyo Night Day",
+        "daybreak",
+        "Daybreak",
         Palette { dark: false, panel: hex(0xe1e2e7), field: hex(0xd0d5e3), widget: hex(0xc4c8da), hover: hex(0xb7c1e3), line: hex(0xa8aecb), ink: hex(0x3760bf), muted: hex(0x6172b0), accent: hex(0x2e7de9), accent_soft: hex(0xb7c1e3), on_accent: hex(0xffffff), ok: hex(0x587539), warn: hex(0x8c6c3e), err: hex(0xf52a65), view_top: hex(0xe9e9ed), view_bottom: hex(0xc4c8da) },
     ),
     (
-        "dracula",
-        "Dracula",
+        "violet",
+        "Violet",
         Palette { dark: true, panel: hex(0x282a36), field: hex(0x21222c), widget: hex(0x343746), hover: hex(0x44475a), line: hex(0x44475a), ink: hex(0xf8f8f2), muted: hex(0x8b95c9), accent: hex(0xbd93f9), accent_soft: hex(0x44475a), on_accent: hex(0x282a36), ok: hex(0x50fa7b), warn: hex(0xf1fa8c), err: hex(0xff5555), view_top: hex(0x343746), view_bottom: hex(0x21222c) },
     ),
     (
-        "nord",
-        "Nord",
+        "frost",
+        "Frost",
         Palette { dark: true, panel: hex(0x2e3440), field: hex(0x272c36), widget: hex(0x3b4252), hover: hex(0x434c5e), line: hex(0x4c566a), ink: hex(0xeceff4), muted: hex(0xa3afc2), accent: hex(0x88c0d0), accent_soft: hex(0x434c5e), on_accent: hex(0x2e3440), ok: hex(0xa3be8c), warn: hex(0xebcb8b), err: hex(0xbf616a), view_top: hex(0x3b4252), view_bottom: hex(0x272c36) },
     ),
     (
-        "gruvbox",
-        "Gruvbox",
+        "ember",
+        "Ember",
         Palette { dark: true, panel: hex(0x282828), field: hex(0x1d2021), widget: hex(0x3c3836), hover: hex(0x504945), line: hex(0x504945), ink: hex(0xebdbb2), muted: hex(0xa89984), accent: hex(0xfabd2f), accent_soft: hex(0x504945), on_accent: hex(0x282828), ok: hex(0xb8bb26), warn: hex(0xfe8019), err: hex(0xfb4934), view_top: hex(0x3c3836), view_bottom: hex(0x1d2021) },
     ),
     (
-        "catppuccin",
-        "Catppuccin Mocha",
+        "plum",
+        "Plum",
         Palette { dark: true, panel: hex(0x1e1e2e), field: hex(0x181825), widget: hex(0x313244), hover: hex(0x45475a), line: hex(0x45475a), ink: hex(0xcdd6f4), muted: hex(0xa6adc8), accent: hex(0xcba6f7), accent_soft: hex(0x45475a), on_accent: hex(0x1e1e2e), ok: hex(0xa6e3a1), warn: hex(0xf9e2af), err: hex(0xf38ba8), view_top: hex(0x313244), view_bottom: hex(0x11111b) },
     ),
     (
-        "catppuccin-latte",
-        "Catppuccin Latte",
+        "cream",
+        "Cream",
         Palette { dark: false, panel: hex(0xeff1f5), field: hex(0xe6e9ef), widget: hex(0xdce0e8), hover: hex(0xccd0da), line: hex(0xbcc0cc), ink: hex(0x4c4f69), muted: hex(0x6c6f85), accent: hex(0x8839ef), accent_soft: hex(0xe3d5fb), on_accent: hex(0xffffff), ok: hex(0x40a02b), warn: hex(0xdf8e1d), err: hex(0xd20f39), view_top: hex(0xeff1f5), view_bottom: hex(0xccd0da) },
     ),
     (
-        "solarized",
-        "Solarized Dark",
+        "deep-sea",
+        "Deep sea",
         Palette { dark: true, panel: hex(0x002b36), field: hex(0x00212b), widget: hex(0x073642), hover: hex(0x0d4452), line: hex(0x2a5561), ink: hex(0xeee8d5), muted: hex(0x93a1a1), accent: hex(0x268bd2), accent_soft: hex(0x073642), on_accent: hex(0xfdf6e3), ok: hex(0x859900), warn: hex(0xb58900), err: hex(0xdc322f), view_top: hex(0x073642), view_bottom: hex(0x00212b) },
     ),
     (
-        "solarized-light",
-        "Solarized Light",
+        "sand",
+        "Sand",
         Palette { dark: false, panel: hex(0xfdf6e3), field: hex(0xeee8d5), widget: hex(0xeee8d5), hover: hex(0xe4ddc8), line: hex(0xd9d2bf), ink: hex(0x586e75), muted: hex(0x93a1a1), accent: hex(0x268bd2), accent_soft: hex(0xdde8ef), on_accent: hex(0xffffff), ok: hex(0x859900), warn: hex(0xb58900), err: hex(0xdc322f), view_top: hex(0xfdf6e3), view_bottom: hex(0xe4ddc8) },
     ),
 ];
@@ -185,8 +185,12 @@ pub fn bold() -> egui::FontFamily {
     egui::FontFamily::Name("bold".into())
 }
 
+/// The ids themes had before they were renamed, and their names now: settings files keep the old.
+const RENAMED: [(&str, &str); 9] = [("tokyonight", "midnight"), ("tokyonight-day", "daybreak"), ("dracula", "violet"), ("nord", "frost"), ("gruvbox", "ember"), ("catppuccin", "plum"), ("catppuccin-latte", "cream"), ("solarized", "deep-sea"), ("solarized-light", "sand")];
+
 /// A theme by id, or the default for an unknown one.
 pub fn find(id: &str) -> &'static (&'static str, &'static str, Palette) {
+    let id = RENAMED.iter().find(|r| r.0 == id).map_or(id, |r| r.1);
     THEMES.iter().find(|t| t.0 == id).unwrap_or(&THEMES[0])
 }
 
@@ -613,5 +617,20 @@ pub fn draw_toned(p: &egui::Painter, r: Rect, icon: Icon, c: Color32, tone: Colo
             rr(0.58, 0.12, 0.78, 0.88, c);
         }
         Icon::Stop => rr(0.18, 0.18, 0.82, 0.82, c),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn old_theme_ids_find_their_new_names() {
+        for (old, new) in RENAMED {
+            assert_eq!(find(old).0, new);
+            assert!(THEMES.iter().any(|t| t.0 == new), "{new} is a theme");
+        }
+        assert_eq!(find("petrol").1, "Clear view");
+        assert_eq!(find("no such theme").0, "light");
     }
 }
