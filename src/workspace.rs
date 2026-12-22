@@ -703,6 +703,23 @@ impl App {
         if row == 2 {
             changed |= self.workholding_ui(ui);
         }
+        if row == 4 {
+            ui.add(egui::Label::new("How hard the job cuts. Normal uses the tool library's numbers as they are; Careful and Quick scale feeds and layer depths by the percentages you set in Settings.").wrap());
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                for (p, name) in [(crate::Pace::Careful, "Careful"), (crate::Pace::Normal, "Normal"), (crate::Pace::Quick, "Quick")] {
+                    if ui.selectable_label(self.pace == p, name).clicked() && self.pace != p {
+                        self.pace = p;
+                        changed = true;
+                    }
+                }
+            });
+            ui.add_space(4.0);
+            ui.add(egui::Label::new(egui::RichText::new(self.pace_text()).color(theme::muted())).wrap());
+            if self.pace != crate::Pace::Normal && ui.button("Set the percentages in Settings").clicked() {
+                self.tab = crate::Tab::Settings;
+            }
+        }
         if row == 3 {
             changed |= num(ui, "Safe height above the work", &mut self.stock.safe_z, 0.5..=100.0, " mm");
             changed |= num(ui, "Keep away from the vise", &mut self.stock.vise_gap, 0.0..=50.0, " mm");

@@ -27,6 +27,38 @@ impl App {
                             self.save_settings();
                         }
 
+                        theme::section(ui, "Pace");
+                        ui.small("A job's Careful or Quick pace scales the tool library's feeds and layer depths by these percentages. Empty: as the library has it. Layers never go deeper than the flutes.");
+                        let mut changed = false;
+                        egui::Grid::new("pace").num_columns(3).spacing([16.0, 6.0]).show(ui, |ui| {
+                            ui.label("");
+                            ui.strong("Feeds");
+                            ui.strong("Layer depth");
+                            ui.end_row();
+                            for (name, by) in [("Careful", &mut self.settings.careful), ("Quick", &mut self.settings.quick)] {
+                                ui.label(name);
+                                for v in by.iter_mut() {
+                                    ui.horizontal(|ui| {
+                                        let mut on = v.is_some();
+                                        if ui.checkbox(&mut on, "").changed() {
+                                            *v = on.then_some(100.0);
+                                            changed = true;
+                                        }
+                                        match v {
+                                            Some(x) => changed |= ui.add(egui::DragValue::new(x).range(10.0..=300.0).speed(1.0).suffix(" %")).changed(),
+                                            None => {
+                                                ui.weak("not set");
+                                            }
+                                        }
+                                    });
+                                }
+                                ui.end_row();
+                            }
+                        });
+                        if changed {
+                            self.save_settings();
+                        }
+
                         theme::section(ui, "Saving");
                         let mut on = !self.settings.autosave_off;
                         if ui.checkbox(&mut on, "Auto-save jobs").on_hover_text("Saves the job a few seconds after each change: to its file, or to a recovery copy until it has one").changed() {
