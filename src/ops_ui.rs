@@ -499,12 +499,18 @@ impl App {
         theme::section(ui, "Depth and step");
         opt(ui, "Step down", &mut op.step_down, row.as_ref().and_then(|r| r.step_down), " mm");
         if matches!(op.kind, OpKind::Face | OpKind::Rough | OpKind::Finish | OpKind::Bore) {
-            opt(ui, "Stepover", &mut op.stepover, row.as_ref().and_then(|r| r.stepover), " mm");
-            if let (Some(t), Some(s)) = (&tool, op.stepover.or(row.as_ref().and_then(|r| r.stepover))) {
+            let given = tool.as_ref().and_then(|t| t.stepover_for(op.kind, row.as_ref()));
+            opt(ui, "Stepover", &mut op.stepover, given, " mm");
+            if let (Some(t), Some(s)) = (&tool, op.stepover.or(given)) {
                 ui.weak(format!("    {:.0}% of the tool", s / t.diameter.max(1e-6) * 100.0));
             }
         }
         if let Some(t) = &tool
+            && op.kind == OpKind::Rough
+            && let Some(a) = t.ramp_for(op.kind, row.as_ref())
+        {
+            ui.small(format!("It spirals into material at {a:.1}°, or ramps in where a helix does not fit."));
+        } else if let Some(t) = &tool
             && !t.center_cutting.unwrap_or(false)
         {
             let ramp = row.as_ref().and_then(|r| r.ramp_angle);

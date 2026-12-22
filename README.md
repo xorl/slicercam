@@ -17,7 +17,7 @@ Installers are on the [Releases](https://github.com/xorl/slicercam/releases) pag
 - **Job tabs:** open several jobs at once, each in its own tab on its own machine, and run them side by side. A machine connected in one tab is taken for the others; tabs behind keep calculating, opening and running.
 - **Prepare:** place, turn, scale, mirror and array the part. Set the stock, and hold it in simple vise jaws or your own vise model.
 - **Cutting steps:** facing, roughing, wall contours, 3D finishing, drilling, helical boring, countersinks and a cutout with tabs. Auto plan picks them from the part and the tools you have.
-- **Roughing in rings,** one stepover at a time, climb milling. Each pocket is cut to its floor before moving on, and the feed slows where the tool meets extra material.
+- **Roughing in rings,** one stepover at a time (half the tool at most unless you set more), climb milling. It spirals into material instead of plunging. Each pocket is cut to its floor before moving on, and the feed slows where the tool meets extra material.
 - **Setups:** a scan finds holes and openings running sideways through the part and cuts them first, with a side of the stock up, while it is still a block; then the top, and the bottom for two-sided jobs. Holes too long for your tools are cut from both ends. You can reorder, add or drop setups and their steps; the preview turns the stock between them, and the job pauses (M0) so you can re-zero.
 - **Tool and material libraries,** with imports from Fusion 360 and CamCraft tool libraries.
 - **Preview:** a stock-removal simulation with a warning when a rapid would hit stock.

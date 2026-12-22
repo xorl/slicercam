@@ -54,7 +54,7 @@ fn catalog() -> Value {
         "plunge": {"type": "number", "exclusiveMinimum": 0, "description": "mm/min"},
         "rpm": {"type": "number", "exclusiveMinimum": 0},
         "step_down": {"type": "number", "exclusiveMinimum": 0, "description": "mm"},
-        "stepover": {"type": "number", "exclusiveMinimum": 0, "description": "mm"},
+        "stepover": {"type": "number", "exclusiveMinimum": 0, "description": "mm. Roughing takes at most half the tool of this, and 40% of the tool when it is not given."},
         "ramp_angle": {"type": "number", "exclusiveMinimum": 0, "exclusiveMaximum": 90, "description": "Degrees from horizontal to ramp into material at. Required for tools that are not centre cutting."},
     }});
     json!([
@@ -75,7 +75,7 @@ fn catalog() -> Value {
             "diameter": {"type": "number", "exclusiveMinimum": 0, "description": "mm"},
             "flutes": {"type": "integer", "minimum": 1},
             "flute_len": {"type": "number", "exclusiveMinimum": 0, "description": "Cutting length, mm"},
-            "center_cutting": {"type": "boolean", "description": "Cuts at its centre, so it may plunge. Unknown counts as no: it ramps, which needs a ramp_angle in its cutting data."},
+            "center_cutting": {"type": "boolean", "description": "Cuts at its centre, so it may plunge (roughing spirals in all the same, at 3 degrees unless its cutting data gives a ramp_angle). Unknown counts as no: it ramps, which needs a ramp_angle in its cutting data."},
             "cutting": {"type": "array", "items": row},
         }}},
         {"name": "set_cutting", "description": "Add or replace a tool's cutting data row for one material and operation on one machine.", "inputSchema": {"type": "object", "required": ["machine", "tool", "row"], "properties": {
