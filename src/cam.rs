@@ -2210,23 +2210,70 @@ pub fn box_tris(lo: [f64; 3], hi: [f64; 3]) -> Vec<Tri> {
 pub fn stats(moves: &[Move], passes: &[Pass], rapid_rate: f64) -> (f64, f64, f64) {
     let (mut cut, mut rapid, mut min) = (0.0, 0.0, 0.0);
     for w in moves.windows(2) {
-        let d = (0..3).map(|k| (w[1].p[k] - w[0].p[k]).powi(2)).sum::<f64>().sqrt();
+        let (d, m) = move_min(&w[0], &w[1], passes, rapid_rate);
         if w[1].rapid {
             rapid += d;
-            min += d / rapid_rate;
         } else {
             cut += d;
-            let vertical = (w[1].p[0] - w[0].p[0]).abs() < 1e-6 && (w[1].p[1] - w[0].p[1]).abs() < 1e-6;
-            let p = &passes[w[1].pass];
-            min += d / if vertical { p.plunge } else { p.feed * w[1].feed };
         }
+        min += m;
     }
     (cut, rapid, min)
+}
+
+/// The length of the move from `a` to `b`, and its minutes at programmed feeds.
+fn move_min(a: &Move, b: &Move, passes: &[Pass], rapid_rate: f64) -> (f64, f64) {
+    let d = (0..3).map(|k| (b.p[k] - a.p[k]).powi(2)).sum::<f64>().sqrt();
+    if b.rapid {
+        return (d, d / rapid_rate);
+    }
+    let vertical = (b.p[0] - a.p[0]).abs() < 1e-6 && (b.p[1] - a.p[1]).abs() < 1e-6;
+    let p = &passes[b.pass];
+    (d, d / if vertical { p.plunge } else { p.feed * b.feed })
+}
+
+/// A stretch of the toolpaths cut by one pass in one setup: moves `from..to`, the minutes it
+/// takes at programmed feeds, and the minutes before it starts.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Run {
+    pub pass: usize,
+    pub from: usize,
+    pub to: usize,
+    pub min: f64,
+    pub before: f64,
+}
+
+/// The toolpaths as runs, in the order they cut: a new run where the pass changes or a setup
+/// starts (`starts`: the first move of each setup).
+pub fn runs(moves: &[Move], passes: &[Pass], rapid_rate: f64, starts: &[usize]) -> Vec<Run> {
+    let mut out: Vec<Run> = Vec::new();
+    let mut total = 0.0;
+    for (i, m) in moves.iter().enumerate() {
+        let t = if i == 0 { 0.0 } else { move_min(&moves[i - 1], m, passes, rapid_rate).1 };
+        match out.last_mut() {
+            Some(r) if r.pass == m.pass && !starts.contains(&i) => (r.to, r.min) = (i + 1, r.min + t),
+            _ => out.push(Run { pass: m.pass, from: i, to: i + 1, min: t, before: total }),
+        }
+        total += t;
+    }
+    out
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn runs_split_by_pass_and_setup_and_add_up() {
+        let passes = vec![pass(OpKind::Rough, 6.0, 3.0, 0.0), pass(OpKind::Finish, 3.0, 1.0, 0.0)];
+        let mv = |pass, x: f64, rapid| Move { rapid, p: [x, 0.0, 0.0], layer: 0, pass, feed: 1.0 };
+        let moves = vec![mv(0, 0.0, true), mv(0, 10.0, false), mv(0, 20.0, false), mv(1, 30.0, false), mv(1, 40.0, true), mv(1, 50.0, false)];
+        let r = runs(&moves, &passes, 1000.0, &[0, 4]);
+        assert_eq!(r.iter().map(|r| (r.pass, r.from, r.to)).collect::<Vec<_>>(), vec![(0, 0, 3), (1, 3, 4), (1, 4, 6)]);
+        let (_, _, min) = stats(&moves, &passes, 1000.0);
+        assert!((r.iter().map(|r| r.min).sum::<f64>() - min).abs() < 1e-9);
+        assert!((r[2].before - r[0].min - r[1].min).abs() < 1e-9);
+    }
 
     pub(crate) fn pass(op: OpKind, d: f64, stepover: f64, leave: f64) -> Pass {
         Pass {

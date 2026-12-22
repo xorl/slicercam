@@ -477,9 +477,8 @@ impl Default for Display {
     }
 }
 
-/// The export dialog's choices.
+/// The export step's choices.
 pub struct ExportState {
-    pub open: bool,
     /// One file with M6 tool changes, or one file per tool.
     pub one_file: bool,
     pub chosen: Vec<bool>,
@@ -491,7 +490,7 @@ pub struct ExportState {
 
 impl Default for ExportState {
     fn default() -> Self {
-        ExportState { open: false, one_file: true, chosen: Vec::new(), saving: None, confirm: None }
+        ExportState { one_file: true, chosen: Vec::new(), saving: None, confirm: None }
     }
 }
 
@@ -558,15 +557,60 @@ fn time(min: f64) -> String {
     format!("{}h {:02}m", (min / 60.0) as u32, (min % 60.0).ceil() as u32)
 }
 
+/// Minutes as a clock: 6:32, or 1:04:10 from an hour.
+pub(crate) fn clock(min: f64) -> String {
+    let s = (min * 60.0).round() as u64;
+    if s >= 3600 { format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60) } else { format!("{}:{:02}", s / 60, s % 60) }
+}
+
+/// How far into the job move `at` is, in minutes: through its run in proportion to its moves.
+pub(crate) fn elapsed(runs: &[crate::cam::Run], at: usize) -> f64 {
+    // ponytail: linear in moves within a run, not in time; per-move times if the clock must be exact
+    runs.iter().find(|r| at < r.to).map_or_else(|| runs.last().map_or(0.0, |r| r.before + r.min), |r| r.before + r.min * at.saturating_sub(r.from) as f64 / (r.to - r.from) as f64)
+}
+
+/// The playback track: a segment per run, as long as its time, filled as far as move `at`,
+/// with `pick` outlined. Gives the move clicked or dragged to.
+fn track(ui: &mut egui::Ui, runs: &[crate::cam::Run], at: usize, pick: Option<usize>, w: f32) -> Option<usize> {
+    let (r, resp) = ui.allocate_exact_size(vec2(w, 24.0), egui::Sense::click_and_drag());
+    let total = runs.iter().map(|r| r.min).sum::<f64>().max(1e-9);
+    let gap = 2.0;
+    let usable = w - gap * runs.len().saturating_sub(1) as f32;
+    let p = ui.painter();
+    // each run's left edge and width; at least 3 wide, so a very short run still shows
+    let mut spans = Vec::with_capacity(runs.len());
+    let mut x = r.left();
+    let mut head = None;
+    for (i, run) in runs.iter().enumerate() {
+        let sw = ((run.min / total) as f32 * usable).max(3.0);
+        let seg = egui::Rect::from_min_size(egui::pos2(x, r.center().y - 4.0), vec2(sw, 8.0));
+        p.rect_filled(seg, 3.0, theme::line());
+        let f = if at >= run.to { 1.0 } else if at <= run.from { 0.0 } else { (at - run.from) as f32 / (run.to - run.from) as f32 };
+        if f > 0.0 {
+            p.rect_filled(egui::Rect::from_min_size(seg.min, vec2(sw * f, 8.0)), 3.0, theme::accent());
+        }
+        if pick == Some(i) {
+            p.rect_stroke(seg.expand(2.0), 4.0, egui::Stroke::new(1.0, theme::accent()), egui::StrokeKind::Outside);
+        }
+        if (run.from..run.to).contains(&at) {
+            head = Some(x + sw * f);
+        }
+        spans.push((x, sw));
+        x += sw + gap;
+    }
+    p.circle_filled(egui::pos2(head.unwrap_or(x - gap), r.center().y), 8.0, theme::accent());
+    let pos = resp.interact_pointer_pos().filter(|_| resp.clicked() || resp.dragged())?;
+    let i = spans.iter().rposition(|(sx, _)| pos.x >= *sx).unwrap_or(0);
+    let (sx, sw) = spans.get(i)?;
+    let f = ((pos.x - sx) / sw).clamp(0.0, 1.0) as f64;
+    let run = &runs[i];
+    Some(if pos.x > x - gap { usize::MAX } else { run.from + (f * (run.to - run.from) as f64) as usize })
+}
+
 impl App {
     /// The right panel while previewing: what is shown, the job's numbers, the warnings.
     pub(crate) fn preview_panel(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            if theme::icon_button(ui, Icon::Up, "Back to the cutting steps").clicked() {
-                self.exit_preview();
-            }
-            ui.heading("Simulation");
-        });
+        ui.label(egui::RichText::new("Simulation").size(17.0).family(theme::bold()).color(theme::accent()));
         let Some(s) = &self.sliced else {
             ui.label("Generate the toolpaths to simulate them.");
             return;
@@ -613,27 +657,20 @@ impl App {
         for w in &s.warnings {
             ui.colored_label(theme::warn(), format!("• {w}"));
         }
-        theme::section(ui, "Tool runs");
-        let mut last = usize::MAX;
-        for p in &s.passes {
-            if p.tool_no != last {
-                ui.strong(format!("T{} {}", p.tool_no, p.tool_name));
-                last = p.tool_no;
-            }
-            ui.weak(format!("   {}: {:.0} mm/min, {:.0} rpm", op_label(p.op), p.feed, p.rpm));
-        }
     }
 
     /// Play, pause, scrub and speed, over the bottom of the 3D view.
     pub(crate) fn playback_bar(&mut self, ui: &mut egui::Ui, rect: egui::Rect) {
         let Some(s) = &self.sliced else { return };
         let n = s.moves.len();
-        let bar = egui::Rect::from_center_size(egui::pos2(rect.center().x, rect.bottom() - 34.0), vec2((rect.width() - 40.0).min(760.0), 44.0));
+        // over the command bar
+        let bar = egui::Rect::from_center_size(egui::pos2(rect.center().x, rect.bottom() - 24.0 - 56.0 - 36.0), vec2((rect.width() - 40.0).min(760.0), 52.0));
         let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(bar));
-        egui::Frame::new().fill(theme::panel()).corner_radius(10.0).stroke(egui::Stroke::new(1.0, theme::line())).inner_margin(egui::Margin::symmetric(12, 8)).show(&mut ui, |ui| {
-            ui.horizontal(|ui| {
-                let icon = if self.playing { Icon::Pause } else { Icon::Play };
-                let play = theme::icon_button(ui, icon, if self.playing { "Pause" } else { "Play" });
+        egui::Frame::new().inner_margin(egui::Margin::symmetric(12, 4)).show(&mut ui, |ui| {
+            ui.horizontal_centered(|ui| {
+                ui.spacing_mut().item_spacing.x = 14.0;
+                let text = egui::RichText::new(if self.playing { "Pause" } else { "Play" }).size(17.0).family(theme::bold()).color(theme::on_accent());
+                let play = ui.add_sized(vec2(96.0, 44.0), egui::Button::new(text).fill(theme::accent()).corner_radius(8.0));
                 if self.play_hint && !self.playing {
                     // new toolpaths wait at the start: a pulsing ring and a word on what to do
                     let t = ui.input(|i| i.time) as f32;
@@ -656,13 +693,19 @@ impl App {
                     self.play_hint = false;
                 }
                 if theme::icon_button(ui, Icon::Stop, "Show the finished job").clicked() {
-                    (self.playing, self.shown, self.dirty, self.play_hint) = (false, usize::MAX, true, false);
+                    (self.playing, self.shown, self.dirty, self.play_hint, self.path_pick) = (false, usize::MAX, true, false, None);
                 }
-                let mut at = self.shown.min(n);
-                ui.spacing_mut().slider_width = (ui.available_width() - 250.0).max(80.0);
-                if ui.add(egui::Slider::new(&mut at, 0..=n).show_value(false)).changed() {
-                    (self.shown, self.playing, self.dirty, self.play_hint) = (at, false, true, false);
+                let at = self.shown.min(n);
+                let w = (ui.available_width() - 360.0).max(80.0);
+                if let Some(to) = track(ui, &self.runs, at, self.path_pick, w) {
+                    (self.shown, self.playing, self.dirty, self.play_hint) = (to, false, true, false);
                 }
+                // the run picked follows playback and scrubbing
+                if self.playing || self.shown.min(n) != at {
+                    self.path_pick = self.runs.iter().position(|r| (r.from..r.to).contains(&self.shown));
+                }
+                let total = self.runs.last().map_or(0.0, |r| r.before + r.min);
+                ui.label(egui::RichText::new(format!("{} of {}", clock(elapsed(&self.runs, self.shown.min(n))), clock(total))).size(16.0));
                 let label = s.moves.get(at.max(1) - 1).filter(|_| at < n).map_or("done".to_string(), |m| {
                     let p = &s.passes[m.pass];
                     format!("T{} {} · Z {:.2}", p.tool_no, op_label(p.op), m.p[2])
@@ -677,7 +720,6 @@ impl App {
         });
     }
 
-    /// The export dialog: which programs, one file or one per tool, save or send.
     /// Playback stopped where the stock is turned for the next setup: what to do on the machine.
     pub(crate) fn turn_over_window(&mut self, ctx: &egui::Context) {
         let up = self.sliced.as_ref().and_then(|s| Some((s.ups.get(self.turn_asked)?.face, s.ups.len())));
@@ -817,60 +859,71 @@ impl App {
         }
     }
 
+    /// The windows of a save in progress, and of files already there.
     pub(crate) fn export_window(&mut self, ctx: &egui::Context) {
         self.saving_window(ctx);
         self.overwrite_window(ctx);
-        if !self.export.open {
-            return;
-        }
+    }
+
+    /// The Export step's list: the programs, one per tool run, and which of them to save.
+    pub(crate) fn export_list(&mut self, ui: &mut egui::Ui) {
         let Some(s) = &self.sliced else {
-            self.export.open = false;
+            ui.label(egui::RichText::new("No toolpaths yet.").color(theme::muted()));
             return;
         };
         if self.export.chosen.len() != s.split.len() {
             self.export.chosen = vec![true; s.split.len()];
         }
-        let mut open = true;
-        let (mut save, mut send) = (false, false);
-        egui::Window::new("Save G-code").open(&mut open).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
-            ui.set_width(620.0);
+        ui.label(egui::RichText::new(if self.export.one_file { "One file with M6 tool changes, holding every tool run:" } else { "One file per tool run: tick the ones to save." }).small().color(theme::muted()));
+        ui.add_space(4.0);
+        for (i, (name, _)) in s.split.iter().enumerate() {
             ui.horizontal(|ui| {
-                ui.selectable_value(&mut self.export.one_file, true, "One file, M6 tool changes");
-                ui.selectable_value(&mut self.export.one_file, false, "One file per tool");
-            });
-            ui.small(if self.export.one_file { "For gSender and controllers set up for tool changes." } else { "For GRBL senders without tool changes: pick which programs to save." });
-            ui.separator();
-            egui::Grid::new("programs").striped(true).num_columns(4).show(ui, |ui| {
-                for h in ["", "Tool run", "Cutting steps", "Tool"] {
-                    ui.strong(h);
-                }
-                ui.end_row();
-                for (i, (name, _)) in s.split.iter().enumerate() {
-                    ui.add_enabled(!self.export.one_file, egui::Checkbox::without_text(&mut self.export.chosen[i]));
-                    ui.label(format!("{}", i + 1));
+                ui.add_enabled(!self.export.one_file, egui::Checkbox::without_text(&mut self.export.chosen[i]));
+                ui.vertical(|ui| {
+                    ui.label(format!("{} {name}", i + 1));
                     let tool = name.rsplit(": ").next().unwrap_or(name);
                     let ops: Vec<&str> = s.passes.iter().filter(|p| p.tool_name == tool).map(|p| op_label(p.op)).collect();
-                    ui.label(ops.join(", "));
-                    ui.label(name);
-                    ui.end_row();
-                }
+                    ui.label(egui::RichText::new(ops.join(", ")).small().color(theme::muted()));
+                });
             });
-            ui.separator();
-            ui.horizontal(|ui| {
-                if theme::primary(ui, true, "Save…").clicked() {
-                    save = true;
-                }
-                if ui.button("Go to Machine →").clicked() {
-                    send = true;
-                }
-            });
-        });
+            ui.add_space(4.0);
+        }
+    }
+
+    /// The Export step's card: one file or one per tool, save, or go to the machine.
+    pub(crate) fn export_card(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        let Some(s) = &self.sliced else {
+            ui.label(egui::RichText::new("Nothing to save yet").size(17.0).family(theme::bold()).color(theme::accent()));
+            ui.label("Make the toolpaths in Paths first.");
+            if ui.button("Go to Paths").clicked() {
+                self.go(crate::Step::Paths);
+            }
+            return;
+        };
+        ui.label(egui::RichText::new("Save G-code").size(17.0).family(theme::bold()).color(theme::accent()));
+        ui.selectable_value(&mut self.export.one_file, true, "One file, M6 tool changes");
+        ui.selectable_value(&mut self.export.one_file, false, "One file per tool");
+        ui.small(if self.export.one_file { "For gSender and controllers set up for tool changes." } else { "For GRBL senders without tool changes: pick which programs to save." });
+        if self.stale {
+            ui.colored_label(theme::warn(), "Changed since the toolpaths were generated.");
+        }
+        let (_, _, min) = crate::cam::stats(&s.moves, &s.passes, self.machine().rapid_rate);
+        ui.label(format!("Estimated time {}", time(min)));
+        ui.add_space(8.0);
+        let (mut save, mut send) = (false, false);
+        let b = egui::Button::new(egui::RichText::new("Save…").color(theme::on_accent()).strong().size(14.0)).fill(theme::accent()).corner_radius(8.0);
+        if ui.add_sized(vec2(ui.available_width(), 52.0), b).clicked() {
+            save = true;
+        }
+        if ui.add(egui::Button::new("Go to Machine").min_size(vec2(ui.available_width(), 32.0))).clicked() {
+            send = true;
+        }
         let name = self.model.as_ref().map_or("job".to_string(), |m| m.name.clone());
         if save {
             if self.export.one_file {
                 if let Some(path) = rfd::FileDialog::new().add_filter("G-code", &["nc", "gcode", "ngc"]).set_file_name(format!("{name}.nc")).save_file() {
-                    self.export.saving = Some(start_saving(vec![(path, s.m6.clone())], ctx));
-                    open = false;
+                    self.export.saving = Some(start_saving(vec![(path, s.m6.clone())], &ctx));
                 }
             } else if !self.export.chosen.iter().any(|c| *c) {
                 self.error = Some("Tick at least one tool run to save".into());
@@ -880,20 +933,18 @@ impl App {
                 let dir = path.parent().map(|d| d.to_path_buf()).unwrap_or_default();
                 let stem = path.file_stem().map_or(name.clone(), |s| s.to_string_lossy().into_owned());
                 let ext = path.extension().map_or("nc".to_string(), |e| e.to_string_lossy().into_owned());
-                let files: Vec<(std::path::PathBuf, String)> = s.split.iter().enumerate().filter(|(i, _)| self.export.chosen[*i]).map(|(i, (tool, g))| (dir.join(format!("{stem}_T{}_{}.{ext}", i + 1, short(tool))), g.clone())).collect();
+                let files: Vec<(std::path::PathBuf, String)> = s.split.iter().enumerate().filter(|(i, _)| self.export.chosen.get(*i).copied().unwrap_or(true)).map(|(i, (tool, g))| (dir.join(format!("{stem}_T{}_{}.{ext}", i + 1, short(tool))), g.clone())).collect();
                 // the save dialog asked about the name given, not the files made from it
                 if files.iter().any(|f| f.0.exists()) {
                     self.export.confirm = Some(files);
                 } else {
-                    self.export.saving = Some(start_saving(files, ctx));
+                    self.export.saving = Some(start_saving(files, &ctx));
                 }
-                open = false;
             }
         }
         if send {
-            (self.tab, open) = (crate::Tab::Device, false);
+            self.tab = crate::Tab::Device;
         }
-        self.export.open = open;
     }
 }
 

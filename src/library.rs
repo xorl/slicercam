@@ -7,6 +7,8 @@ use crate::tools::{self, Cutting, Tool};
 use crate::{App, op_label, opt, optional_cell};
 use egui::{Color32, Rect, Stroke, StrokeKind, pos2, vec2};
 use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, mpsc};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Grade {
@@ -73,6 +75,32 @@ pub struct LibState {
     pub tool: Option<usize>,
     pub pick_for: Option<usize>,
     pub search: String,
+    /// Old G-code being read for its speeds and feeds, and what it gave.
+    pub reading: Option<Reading>,
+    pub found: Vec<Found>,
+    pub found_material: String,
+}
+
+/// G-code files being read on their own thread.
+pub struct Reading {
+    pub files: usize,
+    /// Bytes read so far, of `total`.
+    pub done: Arc<AtomicUsize>,
+    pub total: usize,
+    pub stop: Arc<AtomicBool>,
+    pub hidden: bool,
+    pub result: mpsc::Receiver<Vec<(String, tools::Seen)>>,
+}
+
+/// One tool read back from old G-code, and where its numbers go.
+pub struct Found {
+    pub file: String,
+    pub seen: tools::Seen,
+    /// The library tool to add the row to; none: a new tool.
+    pub to: Option<String>,
+    pub kind: ToolKind,
+    pub op: Option<OpKind>,
+    pub on: bool,
 }
 
 pub fn kind_name(k: ToolKind) -> &'static str {
@@ -122,7 +150,7 @@ fn tool_picture(ui: &mut egui::Ui, t: &Tool) {
     // diameter, under the tip
     let y = tip + 14.0;
     p.line_segment([pos2(cx - w / 2.0, y), pos2(cx + w / 2.0, y)], thin);
-    p.text(pos2(cx, y + 9.0), egui::Align2::CENTER_CENTER, format!("Ø {:.3}", t.diameter), egui::FontId::proportional(11.0), theme::ink());
+    p.text(pos2(cx, y + 9.0), egui::Align2::CENTER_CENTER, format!("{} mm", (t.diameter * 1000.0).round() / 1000.0), egui::FontId::proportional(11.0), theme::ink());
     // flute length, at the side
     let x = cx + w / 2.0 + 12.0;
     p.line_segment([pos2(x, flute_top), pos2(x, tip)], thin);
@@ -265,6 +293,11 @@ impl App {
                         Err(e) => e,
                     });
                 }
+                if ui.add_enabled(self.lib.reading.is_none(), egui::Button::new("Read old G-code…")).on_hover_text("Take the speeds and feeds your old programs ran at, tool by tool").clicked()
+                    && let Some(paths) = rfd::FileDialog::new().add_filter("G-code", &["nc", "gcode", "ngc", "tap", "cnc", "gc", "txt"]).pick_files()
+                {
+                    self.read_gcode(paths);
+                }
             });
             ui.small("A machine uses its own tools and the main library's; its own win when names match.");
             ui.separator();
@@ -308,7 +341,7 @@ impl App {
                     let q = self.lib.search.to_lowercase();
                     egui::ScrollArea::vertical().id_salt("tool list").max_height(480.0).show(ui, |ui| {
                         egui::Grid::new("tool grid").striped(true).num_columns(4).show(ui, |ui| {
-                            for h in ["Name", "Type", "Ø mm", "Data rows"] {
+                            for h in ["Name", "Type", "Size, mm", "Data rows"] {
                                 ui.strong(h);
                             }
                             ui.end_row();
@@ -433,5 +466,188 @@ impl App {
             self.lib.pick_for = None;
         }
         self.lib.tools_open = open;
+    }
+    /// Starts reading old G-code files on a thread.
+    fn read_gcode(&mut self, paths: Vec<std::path::PathBuf>) {
+        let total = paths.iter().filter_map(|p| std::fs::metadata(p).ok()).map(|m| m.len() as usize).sum::<usize>().max(1);
+        let (done, stop) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicBool::new(false)));
+        let (tx, result) = mpsc::channel();
+        let (d, st, files) = (done.clone(), stop.clone(), paths.len());
+        std::thread::spawn(move || {
+            let mut all = Vec::new();
+            let mut before = 0;
+            for p in paths {
+                let Ok(bytes) = std::fs::read(&p) else { continue };
+                let text = String::from_utf8_lossy(&bytes);
+                let name = p.file_name().map_or(String::new(), |n| n.to_string_lossy().into_owned());
+                let seen = tools::from_gcode(&text, |n| {
+                    d.store(before + n, Ordering::Relaxed);
+                    !st.load(Ordering::Relaxed)
+                });
+                before += bytes.len();
+                all.extend(seen.into_iter().map(|s| (name.clone(), s)));
+            }
+            let _ = tx.send(all);
+        });
+        self.lib.reading = Some(Reading { files, done, total, stop, hidden: false, result });
+    }
+
+    /// The reading window, its small reminder when sent to the background, and the results to add.
+    pub(crate) fn gcode_windows(&mut self, ctx: &egui::Context) {
+        if let Some(r) = &mut self.lib.reading {
+            let pct = (r.done.load(Ordering::Relaxed) as f32 / r.total as f32).min(1.0);
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+            let mut stop = false;
+            if r.hidden {
+                egui::Area::new(egui::Id::unique("gcode_reading")).anchor(egui::Align2::RIGHT_BOTTOM, vec2(-16.0, -16.0)).order(egui::Order::Foreground).show(ctx, |ui| {
+                    egui::Frame::popup(ui.style()).show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(format!("Reading old G-code {:.0}%", pct * 100.0));
+                            if ui.small_button("Show").clicked() {
+                                r.hidden = false;
+                            }
+                        });
+                    });
+                });
+            } else {
+                egui::Window::new("Reading old G-code").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0)).show(ctx, |ui| {
+                    ui.set_width(380.0);
+                    ui.label(if r.files == 1 { "Asking your old program what worked.".to_string() } else { format!("Asking {} old programs what worked.", r.files) });
+                    ui.add_space(6.0);
+                    ui.add(egui::ProgressBar::new(pct).show_percentage().animate(true));
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Keep working").on_hover_text("Read in the background; the results open when it is done").clicked() {
+                            r.hidden = true;
+                        }
+                        if ui.button("Stop").clicked() {
+                            stop = true;
+                        }
+                    });
+                });
+            }
+            if stop {
+                r.stop.store(true, Ordering::Relaxed);
+                self.lib.reading = None;
+            } else if let Ok(all) = r.result.try_recv() {
+                self.lib.reading = None;
+                if all.is_empty() {
+                    self.note = Some("No cutting moves found in that G-code.".into());
+                } else {
+                    let list = if self.lib.main_lib { &self.library } else { &self.machines[self.current] };
+                    self.lib.found = all.into_iter().map(|(file, seen)| {
+                        let same = |t: &&Tool| seen.diameter.is_some_and(|d| (t.diameter - d).abs() < 0.01) && seen.kind.is_none_or(|k| k == t.kind);
+                        let to = list.tools.iter().find(same).map(|t| t.name.clone());
+                        let on = seen.feed.is_some() && seen.rpm.is_some() && (to.is_some() || seen.diameter.is_some());
+                        Found { file, kind: seen.kind.unwrap_or_default(), to, op: None, on, seen }
+                    }).collect();
+                    if self.lib.found_material.trim().is_empty() {
+                        self.lib.found_material = self.material.trim().to_string();
+                    }
+                }
+            }
+        }
+        if self.lib.found.is_empty() {
+            return;
+        }
+        let mut open = true;
+        let mut add = false;
+        let target = if self.lib.main_lib { "the main library".to_string() } else { format!("{}'s tools", self.machine().name) };
+        let names: Vec<(String, f64)> = (if self.lib.main_lib { &self.library } else { &self.machines[self.current] }).tools.iter().map(|t| (t.name.clone(), t.diameter)).collect();
+        egui::Window::new("Cutting data from old G-code").open(&mut open).collapsible(false).default_size([860.0, 420.0]).show(ctx, |ui| {
+            ui.label("These are what the programs ran, not a maker's numbers: check them before they cut again.");
+            ui.horizontal(|ui| {
+                ui.label("Material they cut");
+                ui.add(egui::TextEdit::singleline(&mut self.lib.found_material).hint_text("6061, oak, HDPE...").desired_width(180.0));
+            });
+            ui.add_space(4.0);
+            egui::ScrollArea::both().max_height(300.0).show(ui, |ui| {
+                egui::Grid::new("found").striped(true).show(ui, |ui| {
+                    for h in ["", "Tool in the file", "RPM", "Feed", "Plunge", "Each layer", "Add to", "Operation"] {
+                        ui.strong(h);
+                    }
+                    ui.end_row();
+                    let n = |v: Option<f64>| v.map_or("-".to_string(), |v| format!("{v}"));
+                    for (i, f) in self.lib.found.iter_mut().enumerate() {
+                        let usable = f.seen.feed.is_some() && f.seen.rpm.is_some();
+                        ui.add_enabled(usable, egui::Checkbox::without_text(&mut f.on));
+                        let mut what = f.seen.number.map_or(String::new(), |n| format!("T{n} "));
+                        if let Some(d) = f.seen.diameter {
+                            what += &format!("{d} mm ");
+                        }
+                        what += if f.seen.name.is_empty() { "no description" } else { &f.seen.name };
+                        ui.label(what).on_hover_text(&f.file);
+                        ui.label(n(f.seen.rpm));
+                        ui.label(n(f.seen.feed));
+                        ui.label(n(f.seen.plunge));
+                        ui.label(n(f.seen.step_down));
+                        ui.horizontal(|ui| {
+                            egui::ComboBox::from_id_salt(("found_to", i)).width(180.0).selected_text(f.to.clone().unwrap_or_else(|| "A new tool".into())).show_ui(ui, |ui| {
+                                if f.seen.diameter.is_some() {
+                                    ui.selectable_value(&mut f.to, None, "A new tool");
+                                }
+                                for (t, d) in &names {
+                                    ui.selectable_value(&mut f.to, Some(t.clone()), format!("{t} ({d} mm)"));
+                                }
+                            });
+                            if f.to.is_none() {
+                                egui::ComboBox::from_id_salt(("found_kind", i)).selected_text(kind_name(f.kind)).show_ui(ui, |ui| {
+                                    for k in [ToolKind::Flat, ToolKind::Ball, ToolKind::Drill, ToolKind::Chamfer] {
+                                        ui.selectable_value(&mut f.kind, k, kind_name(k));
+                                    }
+                                });
+                            }
+                        });
+                        egui::ComboBox::from_id_salt(("found_op", i)).selected_text(f.op.map_or("any".into(), |o| op_label(o).to_string())).show_ui(ui, |ui| {
+                            ui.selectable_value(&mut f.op, None, "any");
+                            for k in [OpKind::Face, OpKind::Rough, OpKind::Waterline, OpKind::Finish, OpKind::Drill, OpKind::Bore, OpKind::Chamfer, OpKind::Contour] {
+                                ui.selectable_value(&mut f.op, Some(k), op_label(k));
+                            }
+                        });
+                        ui.end_row();
+                    }
+                });
+            });
+            ui.small("Feeds in mm/min. A row with no feed or spindle speed in the file can't be added. A new tool needs its size from the file's comments.");
+            ui.add_space(6.0);
+            let ready = !self.lib.found_material.trim().is_empty() && self.lib.found.iter().any(|f| f.on && (f.to.is_some() || f.seen.diameter.is_some()));
+            if theme::primary(ui, ready, &format!("Add to {target}")).clicked() {
+                add = true;
+            }
+        });
+        if add {
+            let material = self.lib.found_material.trim().to_string();
+            let list = if self.lib.main_lib { &mut self.library } else { &mut self.machines[self.current] };
+            let mut n = 0;
+            for f in self.lib.found.drain(..).filter(|f| f.on) {
+                let (Some(feed), Some(rpm)) = (f.seen.feed, f.seen.rpm) else { continue };
+                let row = Cutting { material: material.clone(), op: f.op, feed, plunge: f.seen.plunge, rpm, step_down: f.seen.step_down, ..Default::default() };
+                let name = match (f.to, f.seen.diameter) {
+                    (Some(t), _) => t,
+                    (None, Some(d)) => {
+                        let mut name = format!("{}{d} mm {}", f.seen.number.map_or(String::new(), |n| format!("T{n} ")), if f.seen.name.is_empty() { kind_name(f.kind).to_lowercase() } else { f.seen.name.clone() });
+                        while list.tool(&name).is_some_and(|t| (t.diameter - d).abs() > 0.01 || t.kind != f.kind) {
+                            name += " (G-code)";
+                        }
+                        if list.tool(&name).is_none() {
+                            list.tools.push(Tool { name: name.clone(), kind: f.kind, diameter: d, ..Default::default() });
+                        }
+                        name
+                    }
+                    (None, None) => continue,
+                };
+                let Some(t) = list.tools.iter_mut().find(|t| t.name == name) else { continue };
+                match t.cutting.iter_mut().find(|c| c.material.eq_ignore_ascii_case(&material) && c.op == f.op) {
+                    Some(c) => *c = row,
+                    None => t.cutting.push(row),
+                }
+                n += 1;
+            }
+            self.note = Some(format!("{n} cutting rows for {material} added to {target}."));
+        }
+        if !open {
+            self.lib.found.clear();
+        }
     }
 }

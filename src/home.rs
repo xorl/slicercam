@@ -195,7 +195,7 @@ impl App {
     }
 }
 
-fn ago(d: std::time::Duration) -> String {
+pub(crate) fn ago(d: std::time::Duration) -> String {
     let s = d.as_secs();
     match s {
         0..=59 => "just now".into(),

@@ -61,6 +61,8 @@ enum Msg {
 pub struct Link {
     tx: Sender<Msg>,
     pub machine: Arc<Mutex<Machine>>,
+    /// Set when the link is dropped, so the reading thread lets go of the port too.
+    closed: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Link {
@@ -84,10 +86,12 @@ impl Link {
         let (tx, rx) = channel();
         let machine = Arc::new(Mutex::new(Machine { connected: true, ..Default::default() }));
         let lines = tx.clone();
-        std::thread::spawn(move || read_lines(reader, lines));
+        let closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let c = closed.clone();
+        std::thread::spawn(move || read_lines(reader, lines, &c));
         let m = machine.clone();
         std::thread::spawn(move || run(rx, writer, m, rx_buffer));
-        Ok(Link { tx, machine })
+        Ok(Link { tx, machine, closed })
     }
 
     /// A line of G-code or a `$` command, sent when the controller has room.
@@ -118,6 +122,7 @@ impl Link {
 
 impl Drop for Link {
     fn drop(&mut self) {
+        self.closed.store(true, std::sync::atomic::Ordering::Relaxed);
         let _ = self.tx.send(Msg::Close);
     }
 }
@@ -128,7 +133,7 @@ fn strip(line: &str) -> &str {
     if line.trim_start().starts_with('(') { "" } else { line.trim() }
 }
 
-fn read_lines(mut r: Box<dyn Read + Send>, tx: Sender<Msg>) {
+fn read_lines(mut r: Box<dyn Read + Send>, tx: Sender<Msg>, closed: &std::sync::atomic::AtomicBool) {
     let (mut buf, mut acc) = ([0u8; 512], Vec::new());
     loop {
         match r.read(&mut buf) {
@@ -146,7 +151,12 @@ fn read_lines(mut r: Box<dyn Read + Send>, tx: Sender<Msg>) {
                     }
                 }
             }
-            Err(e) if matches!(e.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted) => {}
+            // the port is let go of once the link is closed: until then a quiet port times out often
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted) => {
+                if closed.load(std::sync::atomic::Ordering::Relaxed) {
+                    return;
+                }
+            }
             Err(e) => {
                 let _ = tx.send(Msg::Gone(e.to_string()));
                 return;
@@ -685,20 +695,22 @@ mod tests {
         let fake = std::thread::spawn(move || {
             for _ in 0..2 {
                 let (mut s, _) = listener.accept().unwrap();
-                let (mut acc, mut buf) = (Vec::new(), [0u8; 256]);
-                'conn: loop {
-                    let n = s.read(&mut buf).unwrap();
+                let (mut acc, mut buf, mut quiet) = (Vec::new(), [0u8; 256], false);
+                // after the error it answers nothing more but reads on till the sender hangs up: closing
+                // with lines unread would reset the connection, which can lose the error on its way
+                loop {
+                    let n = s.read(&mut buf).unwrap_or(0);
                     if n == 0 {
                         break;
                     }
                     acc.extend(buf[..n].iter().filter(|&&b| b != b'?'));
                     while let Some(i) = acc.iter().position(|&b| b == b'\n') {
                         let l: Vec<u8> = acc.drain(..=i).collect();
-                        let bad = l.starts_with(b"G1 X5");
-                        s.write_all(if bad { b"error:20\n" } else { b"ok\n" }).unwrap();
-                        if bad {
-                            break 'conn; // the job stops there: next connection
+                        if quiet {
+                            continue;
                         }
+                        quiet = l.starts_with(b"G1 X5");
+                        s.write_all(if quiet { b"error:20\n" } else { b"ok\n" }).unwrap();
                     }
                 }
             }

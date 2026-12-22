@@ -6,6 +6,7 @@
 
 mod cam;
 mod camera;
+mod commands;
 mod device;
 mod home;
 mod io;
@@ -20,6 +21,7 @@ mod settings;
 mod setups;
 mod sim;
 mod space_mouse;
+mod steps;
 mod theme;
 mod tools;
 mod view;
@@ -59,6 +61,7 @@ fn main() -> eframe::Result {
             if let Some(rs) = cc.wgpu_render_state.as_ref() {
                 view::install(rs);
             }
+            theme::fonts(&cc.egui_ctx);
             let mut app = App::default();
             if let Some(path) = std::env::args().nth(1).map(std::path::PathBuf::from) {
                 if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("scjob")) {
@@ -87,6 +90,11 @@ pub struct Model {
     pub base: (Vec<Tri>, Vec<cam::Hole>, Vec<cam::Cone>),
     /// Turns, scales, mirrors and arrays made to it, in order.
     pub xforms: Vec<Xf>,
+    /// Its top face, pockets, steps and outside walls, found from `raw`.
+    pub areas: Vec<steps::Area>,
+    /// Its rounded inside corners as the file has them, and after the changes.
+    pub base_corners: Vec<cam::Hole>,
+    pub corners: Vec<cam::Hole>,
 }
 
 /// A change made to the part, about its own centre.
@@ -299,7 +307,7 @@ impl Model {
             let (loops, units_stated) = io::load_dxf(&String::from_utf8_lossy(&text)).map_err(fail)?;
             let dxf = Dxf { loops, depth: 3.0, pockets: false, units_stated };
             let raw = io::extrude(&dxf.loops, dxf.depth, dxf.pockets, 0.1);
-            return Ok(Model { name, base: (raw.clone(), Vec::new(), Vec::new()), raw, dxf: Some(dxf), setup: None, holes: Vec::new(), cones: Vec::new(), xforms: Vec::new() });
+            return Ok(Model { name, base: (raw.clone(), Vec::new(), Vec::new()), raw, dxf: Some(dxf), setup: None, holes: Vec::new(), cones: Vec::new(), xforms: Vec::new(), areas: Vec::new(), base_corners: Vec::new(), corners: Vec::new() });
         }
         let bodies = io::load_bodies(path).map_err(fail)?;
         let (part, setup) = match classify(bodies.clone()) {
@@ -309,13 +317,15 @@ impl Model {
         let raw: Vec<Tri> = part.iter().flat_map(|b| b.tris.iter().copied()).collect();
         let holes: Vec<cam::Hole> = part.iter().flat_map(|b| b.holes.iter().cloned()).collect();
         let cones: Vec<cam::Cone> = part.iter().flat_map(|b| b.cones.iter().cloned()).collect();
-        Ok(Model { name, base: (raw.clone(), holes.clone(), cones.clone()), raw, dxf: None, setup, holes, cones, xforms: Vec::new() })
+        let corners: Vec<cam::Hole> = part.iter().flat_map(|b| b.corners.iter().cloned()).collect();
+        Ok(Model { name, base: (raw.clone(), holes.clone(), cones.clone()), areas: steps::areas(&raw), raw, dxf: None, setup, holes, cones, xforms: Vec::new(), base_corners: corners.clone(), corners })
     }
 
     /// Rebuilds the part from the file's with every change in `xforms`; whether some holes or
     /// countersinks could no longer be found (a turn that leaves them slanted, say).
     pub fn reapply(&mut self) -> bool {
         let (mut tris, mut holes, mut cones) = self.base.clone();
+        let mut corners = self.base_corners.clone();
         let mut lost = false;
         for &x in &self.xforms {
             let (lo, hi) = bbox(&tris);
@@ -323,9 +333,11 @@ impl Model {
             let size = [hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]];
             let (h, k, l) = xf_features(x, c, size, holes, cones);
             (holes, cones, lost) = (h, k, lost || l);
+            corners = xf_features(x, c, size, corners, Vec::new()).0;
             tris = xf_tris(x, c, size, tris);
         }
-        (self.raw, self.holes, self.cones) = (tris, holes, cones);
+        (self.raw, self.holes, self.cones, self.corners) = (tris, holes, cones, corners);
+        self.areas = if self.dxf.is_some() { Vec::new() } else { steps::areas(&self.raw) };
         lost
     }
 
@@ -912,6 +924,30 @@ pub(crate) struct Settings {
     /// How the 3D mouse moves the view.
     #[serde(default)]
     pub space_mouse: space_mouse::Prefs,
+    /// What Make paths does once it has chosen the cutting steps.
+    #[serde(default)]
+    pub after_make: AfterMake,
+}
+
+/// Where Make paths goes once it has chosen the cutting steps.
+#[derive(Clone, Copy, Default, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
+pub(crate) enum AfterMake {
+    /// Stop at Setup, to check the stock, the holding and the zero first.
+    Setup,
+    /// Ask each time.
+    #[default]
+    Ask,
+    /// Calculate the toolpaths and show them.
+    Paths,
+}
+
+/// The four steps of a job in the CAM workspace, shown across the top of the view.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) enum Step {
+    Import,
+    Setup,
+    Paths,
+    Export,
 }
 
 fn settings_file() -> std::path::PathBuf {
@@ -1058,6 +1094,26 @@ pub(crate) struct App {
     picker: bool,
     new_project: bool,
     previewing: bool,
+    /// The step of the job open across the top of the view.
+    step: Step,
+    /// The toolpaths as runs, one pass in one setup each, with their times.
+    runs: Vec<cam::Run>,
+    /// The run picked in the Paths list.
+    path_pick: Option<usize>,
+    /// Why the last Make paths, or the last calculating, failed.
+    path_error: Option<String>,
+    /// The feature picked on the Import card, painted on the part.
+    feature_pick: Option<usize>,
+    /// The inside corner radius the user chose to leave rounder than the tool cuts.
+    corner_ok: Option<f64>,
+    /// The Setup step's row open in its card.
+    setup_row: usize,
+    /// Make paths has chosen the steps and asks whether to stop at Setup.
+    ask_next: bool,
+    /// The command bar under the view.
+    cmd: commands::CommandBar,
+    /// What each recent job holds, read from its file once: shown under its name.
+    recent_about: std::collections::HashMap<std::path::PathBuf, String>,
     materials: Vec<library::Family>,
     lib: library::LibState,
     sim: Option<sim::Sim>,
@@ -1100,12 +1156,20 @@ enum LogMode {
 impl Default for App {
     fn default() -> Self {
         let mut machines = tools::load_all();
+        let had_machines = !machines.is_empty();
         if machines.is_empty() {
             machines.push(Machine::new("My CNC"));
         }
-        let mut settings: Settings = std::fs::read(settings_file()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        let file = std::fs::read(settings_file()).ok();
+        // a new install: no settings and no machines of its own yet
+        let new = file.is_none() && !had_machines;
+        let mut settings: Settings = file.and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
         if settings.theme.is_empty() {
-            settings.theme = if settings.dark { "dark" } else { "light" }.into();
+            settings.theme = if new { "petrol" } else if settings.dark { "dark" } else { "light" }.into();
+        }
+        if new {
+            // kept, so the next start is not taken for an existing install's
+            let _ = std::fs::create_dir_all(tools::dir()).and_then(|_| std::fs::write(settings_file(), serde_json::to_vec_pretty(&settings).unwrap_or_default()));
         }
         let view = view::View::default();
         App {
@@ -1179,6 +1243,16 @@ impl Default for App {
             picker: false,
             new_project: false,
             previewing: false,
+            step: Step::Import,
+            runs: Vec::new(),
+            path_pick: None,
+            path_error: None,
+            feature_pick: None,
+            corner_ok: None,
+            setup_row: 0,
+            ask_next: false,
+            cmd: commands::CommandBar::default(),
+            recent_about: Default::default(),
             materials: library::load(),
             lib: library::LibState::default(),
             sim: None,
@@ -1280,8 +1354,6 @@ impl eframe::App for App {
         self.drain_messages();
         let bar_frame = egui::Frame::new().fill(theme::panel()).inner_margin(egui::Margin::symmetric(8, 4)).stroke(egui::Stroke::new(1.0, theme::line()));
         Panel::top("bar").frame(bar_frame).show(ui, |ui| self.top_bar(ui));
-        let tabs_frame = egui::Frame::new().fill(theme::panel()).inner_margin(egui::Margin::symmetric(8, 3));
-        Panel::top("job tabs").frame(tabs_frame).show(ui, |ui| self.job_tabs(ui));
         match self.log_mode {
             LogMode::Docked => {
                 Panel::bottom("log").resizable(true).default_size(160.0).show(ui, |ui| self.log_ui(ui));
@@ -1300,6 +1372,7 @@ impl eframe::App for App {
         let ctx = ui.ctx().clone();
         self.materials_window(&ctx);
         self.tools_window(&ctx);
+        self.gcode_windows(&ctx);
         self.export_window(&ctx);
         self.turn_over_window(&ctx);
         self.close_window(&ctx);
@@ -1312,8 +1385,8 @@ impl eframe::App for App {
             }
             Tab::Home => self.home(ui),
             Tab::Cam => {
-                Panel::bottom("status").exact_size(24.0).show(ui, |ui| self.status_bar(ui));
-                Panel::right("panel").default_size(370.0).min_size(320.0).show(ui, |ui| self.cam_panel(ui));
+                self.follow_step();
+                self.ask_next_window(&ctx);
                 CentralPanel::no_frame().show(ui, |ui| self.viewport(ui));
             }
             Tab::Device => self.device_page(ui),
@@ -1348,7 +1421,7 @@ impl App {
                 }
                 self.show_toolpaths(s);
             }
-            Ok(Err(e)) => (self.error, self.slicing) = (Some(e), None),
+            Ok(Err(e)) => (self.error, self.path_error, self.slicing) = (Some(e.clone()), Some(e), None),
             Err(std::sync::mpsc::TryRecvError::Empty) if front => {
                 let (done, what) = self.progress.lock().map(|p| (p.done, p.what.clone())).unwrap_or_default();
                 egui::Modal::new(egui::Id::unique("slicing")).show(ctx, |ui| {
@@ -1367,7 +1440,7 @@ impl App {
                 ctx.request_repaint_after(std::time::Duration::from_millis(100));
             }
             Err(std::sync::mpsc::TryRecvError::Empty) => {}
-            Err(_) => (self.error, self.slicing) = (Some("calculating failed".into()), None),
+            Err(_) => (self.error, self.path_error, self.slicing) = (Some("calculating failed".into()), Some("calculating failed".into()), None),
         }
     }
 
@@ -1781,6 +1854,7 @@ impl App {
         }
         (self.material, self.ops, self.tabs, self.tab_opts, self.two_sided, self.setups) = (p.material, p.ops, p.tabs, p.tab_opts, p.two_sided, p.setups);
         (self.sliced, self.dirty, self.fit, self.previewing, self.editing, self.stale) = (None, true, true, false, None, false);
+        self.step = if self.ops.is_empty() { Step::Import } else { Step::Setup };
         (self.undo, self.redo, self.last) = (Vec::new(), Vec::new(), None);
         self.tab = Tab::Cam;
         if l.recover {
@@ -1801,8 +1875,11 @@ impl App {
     /// New toolpaths into the preview, stopped at the start with the play button saying to
     /// press it.
     fn show_toolpaths(&mut self, s: Sliced) {
+        let starts: Vec<usize> = s.ups.iter().map(|u| u.moves).collect();
+        (self.runs, self.path_pick, self.path_error) = (cam::runs(&s.moves, &s.passes, self.machine().rapid_rate, &starts), None, None);
         (self.show_layers, self.sliced, self.slicing, self.dirty, self.next_program, self.stale) = (s.layers, Some(s), None, true, 0, false);
         (self.shown, self.playing, self.previewing, self.sim, self.editing, self.play_hint) = (0, false, true, None, None, true);
+        self.step = Step::Paths;
     }
 
     /// What toolpaths for the job as it stands are calculated from: kept toolpaths are used again
@@ -1814,7 +1891,8 @@ impl App {
     /// A fresh job: everything about the part, the stock and the operations cleared.
     fn new_job(&mut self) {
         (self.model, self.model_path, self.project_path, self.holder, self.autosaved) = (None, None, None, None, None);
-        (self.ops, self.sliced, self.previewing, self.editing, self.auto_notes) = (Vec::new(), None, false, None, Vec::new());
+        (self.ops, self.sliced, self.previewing, self.editing, self.auto_notes, self.feature_pick, self.corner_ok) = (Vec::new(), None, false, None, Vec::new(), None, None);
+        self.step = Step::Import;
         self.stock.jaws.clear();
         (self.undo, self.redo, self.last, self.dirty, self.fit) = (Vec::new(), Vec::new(), None, true, true);
     }
@@ -1849,7 +1927,8 @@ impl App {
         self.model_path = Some(path.into());
         // another part: its own scan
         self.setups.clear();
-        (self.sliced, self.error, self.dirty, self.fit, self.previewing) = (None, None, true, true, false);
+        (self.sliced, self.error, self.dirty, self.fit, self.previewing, self.feature_pick, self.corner_ok) = (None, None, true, true, false, None, None);
+        self.step = Step::Import;
     }
 
     /// What the cutter must stay out of: the jaws and the vise.
@@ -1960,10 +2039,6 @@ impl App {
         setups::between(&self.turn_from, &to, t * t * (3.0 - 2.0 * t))
     }
 
-    fn exit_preview(&mut self) {
-        (self.previewing, self.playing, self.dirty) = (false, false, true);
-    }
-
     /// With the part to stay centred, put it back in the middle of the stock in X/Y: after the
     /// stock is resized, or the part turned, scaled or swapped. Runs whenever the scene changes.
     fn keep_centred(&mut self) {
@@ -1999,10 +2074,23 @@ impl App {
         };
         let turn_tris = |tris: &[Tri]| -> Vec<Tri> { tris.iter().map(|t| [turn(t[0]), turn(t[1]), turn(t[2])]).collect() };
         let turning = previewing && self.turned < 1.0;
-        let mat = library::colour(&self.materials, &self.material);
+        let mut mat = library::colour(&self.materials, &self.material);
+        let rgb = |c: egui::Color32| Rgb(c.r(), c.g(), c.b());
+        // the theme's own part and vise colours; the material left takes the part's
+        let (part_c, vise_c) = theme::scene_colours().map_or((Rgb(52, 150, 142), Rgb(90, 110, 140)), |(p, v)| (rgb(p), rgb(v)));
+        if let Some((p, _)) = theme::scene_colours() {
+            mat = [p.r(), p.g(), p.b()];
+        }
         if let Some(m) = &self.model {
             if !previewing || d.part {
-                let mut part = SceneMesh::solid(mesh(&turn_tris(&m.placed(self.stock.part_at))), Rgb(52, 150, 142));
+                let mut part = SceneMesh::solid(mesh(&turn_tris(&m.placed(self.stock.part_at))), part_c);
+                // the feature picked on the Import card, painted over the part
+                if let (false, Step::Import, Some(i)) = (previewing, self.step, self.feature_pick)
+                    && let Some((f, _)) = steps::features(&m.holes, &m.cones, &m.areas).get(i)
+                {
+                    let (placed, setup) = m.job(&self.stock);
+                    scene.meshes.push(SceneMesh::solid(mesh(&steps::feature_tris(&placed, &setup, f, &m.areas)), rgb(theme::accent())));
+                }
                 if previewing {
                     part.opacity = 0.35;
                 }
@@ -2012,7 +2100,7 @@ impl App {
         if !previewing || d.fixtures {
             let jaws = self.stock.jaw_tris();
             if !jaws.is_empty() {
-                scene.meshes.push(SceneMesh::solid(mesh(&jaws), Rgb(90, 110, 140)));
+                scene.meshes.push(SceneMesh::solid(mesh(&jaws), vise_c));
             }
             if let Some(h) = &self.holder {
                 // the base in green, the fixed jaw darker, moving parts amber; the part named in the
@@ -2025,12 +2113,12 @@ impl App {
                     }
                     match role {
                         JawRole::Base => base.extend(tris),
-                        JawRole::Fixed => scene.meshes.push(SceneMesh::solid(mesh(&tris), Rgb(84, 104, 80))),
+                        JawRole::Fixed => scene.meshes.push(SceneMesh::solid(mesh(&tris), if theme::scene_colours().is_some() { vise_c } else { Rgb(84, 104, 80) })),
                         JawRole::Moving => scene.meshes.push(SceneMesh::solid(mesh(&tris), Rgb(196, 150, 72))),
                     }
                 }
                 if !base.is_empty() {
-                    scene.meshes.push(SceneMesh::solid(mesh(&base), Rgb(120, 140, 110)));
+                    scene.meshes.push(SceneMesh::solid(mesh(&base), if theme::scene_colours().is_some() { vise_c } else { Rgb(120, 140, 110) }));
                 }
                 if !lit.is_empty() {
                     scene.meshes.push(SceneMesh::solid(mesh(&lit), Rgb(90, 220, 210)));
@@ -2061,15 +2149,20 @@ impl App {
                 scene.lines.push(line(l, c, 1.5));
             }
         }
+        // a floor under the stock and whatever holds it, reaching well past them
         let step = 10.0;
-        let grid = if theme::p().dark { Rgb(90, 90, 100) } else { Rgb(200, 202, 208) };
-        for k in 0..=(sx / step) as usize {
-            let x = k as f64 * step;
-            scene.grid.push(SceneLine { alpha: 0.5, ..line(vec![view::v([x, 0.0, -sz]), view::v([x, sy, -sz])], grid, 1.0) });
+        let grid = if theme::scene_colours().is_some() { rgb(theme::line()) } else if theme::p().dark { Rgb(90, 90, 100) } else { Rgb(200, 202, 208) };
+        let floor = self.avoid().iter().flatten().map(|p| p[2]).fold(-sz, f64::min);
+        let reach = (sx.max(sy) * 2.0).max(100.0);
+        let (x0, x1) = (((-reach) / step).floor() * step, ((sx + reach) / step).ceil() * step);
+        let (y0, y1) = (((-reach) / step).floor() * step, ((sy + reach) / step).ceil() * step);
+        for k in 0..=((x1 - x0) / step) as usize {
+            let x = x0 + k as f64 * step;
+            scene.grid.push(SceneLine { alpha: 0.5, ..line(vec![view::v([x, y0, floor]), view::v([x, y1, floor])], grid, 1.0) });
         }
-        for k in 0..=(sy / step) as usize {
-            let y = k as f64 * step;
-            scene.grid.push(SceneLine { alpha: 0.5, ..line(vec![view::v([0.0, y, -sz]), view::v([sx, y, -sz])], grid, 1.0) });
+        for k in 0..=((y1 - y0) / step) as usize {
+            let y = y0 + k as f64 * step;
+            scene.grid.push(SceneLine { alpha: 0.5, ..line(vec![view::v([x0, y, floor]), view::v([x1, y, floor])], grid, 1.0) });
         }
         // work zero: a small axis triad at the stock's front-left top corner
         let tri = sx.min(sy).clamp(10.0, 40.0) * 0.4;
@@ -2440,7 +2533,7 @@ mod tests {
         assert_eq!(p, part);
         assert_eq!(s.stock, ([10.0, 10.0, 20.0], [60.0, 40.0, 30.0]));
         assert_eq!(bbox(&s.holder.work([50.0, 30.0, 10.0])), ([-10.0, 0.0, -15.0], [1.0, 30.0, -7.0]));
-        let m = Model { name: "t".into(), base: (p.clone(), Vec::new(), Vec::new()), raw: p, dxf: None, setup: Some(s), holes: Vec::new(), cones: Vec::new(), xforms: Vec::new() };
+        let m = Model { name: "t".into(), base: (p.clone(), Vec::new(), Vec::new()), raw: p, dxf: None, setup: Some(s), holes: Vec::new(), cones: Vec::new(), xforms: Vec::new(), areas: Vec::new(), base_corners: Vec::new(), corners: Vec::new() };
         assert_eq!(m.stock_from_file(), Some(([50.0, 30.0, 10.0], [5.0, 5.0, 2.0])));
         assert!(classify(vec![body("part", part)]).is_none());
     }
@@ -2451,7 +2544,7 @@ mod tests {
     fn transforms_carry_holes() {
         let tris = cam::box_tris([0.0, 0.0, 0.0], [40.0, 20.0, 10.0]);
         let hole = cam::Hole { at: [10.0, 10.0], d: 5.0, top: 10.0, bottom: 0.0 };
-        let mut m = Model { name: "t".into(), base: (tris.clone(), vec![hole], Vec::new()), raw: tris.clone(), dxf: None, setup: None, holes: Vec::new(), cones: Vec::new(), xforms: Vec::new() };
+        let mut m = Model { name: "t".into(), base: (tris.clone(), vec![hole], Vec::new()), raw: tris.clone(), dxf: None, setup: None, holes: Vec::new(), cones: Vec::new(), xforms: Vec::new(), areas: Vec::new(), base_corners: Vec::new(), corners: Vec::new() };
         let close = |a: [f64; 2], b: [f64; 2]| (a[0] - b[0]).abs() < 1e-9 && (a[1] - b[1]).abs() < 1e-9;
         // a quarter turn about Z: 40 × 20 becomes 20 × 40, the hole goes round the centre (20, 10)
         m.xforms = vec![Xf::Rotate { axis: 2, deg: 90.0 }];

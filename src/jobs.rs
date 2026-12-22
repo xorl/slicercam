@@ -85,6 +85,12 @@ job_state! {
     autosave_failed: bool = false,
     editing: Option<usize> = None,
     previewing: bool = false,
+    step: crate::Step = crate::Step::Import,
+    runs: Vec<cam::Run> = Vec::new(),
+    path_pick: Option<usize> = None,
+    path_error: Option<String> = None,
+    feature_pick: Option<usize> = None,
+    corner_ok: Option<f64> = None,
     sim: Option<sim::Sim> = None,
     export: sim::ExportState = sim::ExportState::default(),
     undo: Vec<Snap> = Vec::new(),
@@ -256,7 +262,7 @@ impl App {
         (0..self.jobs.len()).map(|i| if i == self.front { self.status() } else { self.with_job(i, |a| a.status()) }).collect()
     }
 
-    /// The row of job tabs under the top bar: the overview, then each job's name and where it
+    /// The job tabs in the top bar: the overview, then each job's name and where it
     /// has got to, a close button, and a tab to add.
     pub(crate) fn job_tabs(&mut self, ui: &mut egui::Ui) {
         let all = self.statuses();

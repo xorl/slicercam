@@ -296,6 +296,12 @@ fn ready<'a>(m: &Machine, material: &str, depth: f64, t: &'a Tool, op: OpKind, s
     (enters && fits && full && t.diameter > 0.0).then_some(r)
 }
 
+/// The biggest flat end mill on `m` small enough for inside corners of radius `r`, with complete
+/// waterline data for `material` reaching `depth`.
+pub fn corner_tool<'a>(m: &'a Machine, material: &str, depth: f64, r: f64) -> Option<&'a Tool> {
+    m.tools.iter().filter(|t| t.kind == ToolKind::Flat && t.diameter / 2.0 <= r + 1e-6 && ready(m, material, depth, t, OpKind::Waterline, false).is_some()).max_by(|a, b| a.diameter.total_cmp(&b.diameter))
+}
+
 /// Steps for a side setup cutting openings `depth` deep: each round one (`round`, diameters)
 /// drilled with a drill its size, else bored with the biggest flat end mill that fits it; each
 /// other one (`other`, the widest tool each takes) roughed out with the biggest flat that fits
@@ -705,9 +711,263 @@ fn camcraft(r: &Value) -> Option<Tool> {
     })
 }
 
+/// What one tool did in a G-code program, read back so it can become cutting data.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Seen {
+    /// The T number, when the program changes tools.
+    pub number: Option<u32>,
+    /// The tool's description from the program's comments, empty when it has none.
+    pub name: String,
+    pub kind: Option<ToolKind>,
+    /// mm
+    pub diameter: Option<f64>,
+    pub rpm: Option<f64>,
+    /// mm/min: the feed it cut the most length at.
+    pub feed: Option<f64>,
+    /// mm/min: the feed of its straight plunges.
+    pub plunge: Option<f64>,
+    /// mm: the most common gap between the levels it cut flat at.
+    pub step_down: Option<f64>,
+}
+
+/// The tools a G-code program uses and the speeds and feeds it ran them at, in the order they first cut.
+/// Comments such as `(T1 D=6 - flat end mill)` or `; Tool 2: 1/4" ball` name and size them.
+/// `going` hears how many bytes are read now and then, and stops the reading by returning false.
+pub fn from_gcode(text: &str, mut going: impl FnMut(usize) -> bool) -> Vec<Seen> {
+    #[derive(Default)]
+    struct Acc {
+        number: Option<u32>,
+        about: String,
+        feed: Vec<(f64, f64)>,
+        plunge: Vec<(f64, f64)>,
+        rpm: Vec<(f64, f64)>,
+        levels: Vec<(f64, f64)>,
+    }
+    // the value covering the most length; values within 0.1 count as one
+    fn most(v: &[(f64, f64)]) -> Option<f64> {
+        let mut by: Vec<(f64, f64)> = Vec::new();
+        for &(x, len) in v {
+            match by.iter_mut().find(|b| (b.0 - x).abs() < 0.1) {
+                Some(b) => b.1 += len,
+                None => by.push((x, len)),
+            }
+        }
+        by.into_iter().max_by(|a, b| a.1.total_cmp(&b.1)).map(|b| (b.0 * 1000.0).round() / 1000.0)
+    }
+    let mut about: Vec<(u32, String)> = Vec::new(); // tool list comments before the first change
+    let mut accs: Vec<Acc> = vec![Acc::default()];
+    let (mut inch, mut rel, mut motion) = (false, false, 0u32);
+    let (mut pos, mut f, mut sp) = ([0.0f64; 3], 0.0, 0.0);
+    let mut read = 0;
+    for (n, raw) in text.lines().enumerate() {
+        read += raw.len() + 1;
+        if n % 4096 == 0 && !going(read) {
+            return Vec::new();
+        }
+        let mut words = String::new();
+        let mut notes: Vec<String> = Vec::new();
+        let mut it = raw.chars();
+        while let Some(c) = it.next() {
+            match c {
+                '(' => notes.push(it.by_ref().take_while(|&c| c != ')').collect()),
+                ';' => {
+                    notes.push(it.by_ref().collect());
+                    break;
+                }
+                c => words.push(c.to_ascii_uppercase()),
+            }
+        }
+        let mut w: Vec<(char, f64)> = Vec::new();
+        let b: Vec<char> = words.chars().filter(|c| !c.is_whitespace()).collect();
+        let mut i = 0;
+        while i < b.len() {
+            let l = b[i];
+            let mut j = i + 1;
+            while j < b.len() && (b[j].is_ascii_digit() || matches!(b[j], '.' | '-' | '+')) {
+                j += 1;
+            }
+            if l.is_ascii_alphabetic() && let Ok(v) = b[i + 1..j].iter().collect::<String>().parse::<f64>() {
+                w.push((l, v));
+            }
+            i = j.max(i + 1);
+        }
+        let sc = if inch { 25.4 } else { 1.0 };
+        let mut next = pos;
+        let mut moved = false;
+        for &(l, v) in &w {
+            match l {
+                'G' if v == 20.0 => inch = true,
+                'G' if v == 21.0 => inch = false,
+                'G' if v == 90.0 => rel = false,
+                'G' if v == 91.0 => rel = true,
+                'G' if v <= 3.0 && v.fract() == 0.0 => motion = v as u32,
+                'T' => {
+                    let n = v as u32;
+                    if accs.last().is_some_and(|a| a.number.is_some() || !a.feed.is_empty()) {
+                        accs.push(Acc::default());
+                    }
+                    let a = accs.last_mut().unwrap();
+                    a.number = Some(n);
+                    a.about = about.iter().find(|t| t.0 == n).map(|t| t.1.clone()).unwrap_or_default();
+                }
+                'S' => sp = v,
+                'F' => f = v * if inch || w.iter().any(|w| *w == ('G', 20.0)) { 25.4 } else { 1.0 },
+                'X' | 'Y' | 'Z' => {
+                    let k = (l as u8 - b'X') as usize;
+                    let v = v * if w.iter().any(|w| *w == ('G', 20.0)) { 25.4 } else { sc };
+                    next[k] = if rel { next[k] + v } else { v };
+                    moved = true;
+                }
+                _ => {}
+            }
+        }
+        for n in notes {
+            let t = n.trim();
+            let up = t.to_uppercase();
+            let numbered = up.strip_prefix("TOOL").or_else(|| up.strip_prefix('T')).map(|r| r.trim_start_matches([' ', ':', '#']));
+            if let Some(r) = numbered {
+                let d: String = r.chars().take_while(|c| c.is_ascii_digit()).collect();
+                if let Ok(num) = d.parse::<u32>() {
+                    let rest = t[t.len() - r.len() + d.len()..].trim_start_matches([' ', ':', '-', '=']).trim().to_string();
+                    if accs.len() == 1 && accs[0].number.is_none() {
+                        about.push((num, rest.clone()));
+                    }
+                    if let Some(a) = accs.last_mut().filter(|a| a.number == Some(num) && a.about.is_empty()) {
+                        a.about = rest;
+                    }
+                    continue;
+                }
+            }
+            // a plain description just after a tool change
+            if let Some(a) = accs.last_mut().filter(|a| a.number.is_some() && a.about.is_empty() && a.feed.is_empty()) && (tool_kind(t).is_some() || tool_size(t).is_some()) {
+                a.about = t.to_string();
+            }
+        }
+        if moved && motion >= 1 {
+            let a = accs.last_mut().unwrap();
+            let xy = (next[0] - pos[0]).hypot(next[1] - pos[1]);
+            let dz = next[2] - pos[2];
+            if xy > 1e-6 {
+                a.feed.push((f, xy));
+                if sp > 0.0 {
+                    a.rpm.push((sp, xy));
+                }
+                if dz.abs() < 1e-6 && motion == 1 {
+                    a.levels.push(((next[2] * 100.0).round() / 100.0, xy));
+                }
+            } else if dz < -1e-6 {
+                a.plunge.push((f, -dz));
+            }
+        }
+        pos = next;
+    }
+    accs.into_iter()
+        .filter(|a| !a.feed.is_empty())
+        .map(|a| {
+            // the levels it cut a real share of its length flat at: a 3D surface has none
+            let mut by: Vec<(f64, f64)> = Vec::new();
+            for &(z, len) in &a.levels {
+                match by.iter_mut().find(|b| b.0 == z) {
+                    Some(b) => b.1 += len,
+                    None => by.push((z, len)),
+                }
+            }
+            // measured against the typical busy level, so slow rapids at a clearance height don't set the bar
+            let mut lens: Vec<f64> = by.iter().map(|b| b.1).collect();
+            lens.sort_by(|a, b| b.total_cmp(a));
+            let typical = lens.get(lens.len().min(10) / 2).copied().unwrap_or(0.0);
+            let mut lv: Vec<f64> = by.iter().filter(|b| b.1 >= typical / 3.0).map(|b| b.0).collect();
+            lv.sort_by(|a, b| b.total_cmp(a));
+            let gaps: Vec<(f64, f64)> = lv.windows(2).map(|p| (p[0] - p[1], 1.0)).collect();
+            // a gap seen once is a finishing pass, not a step-down
+            let step_down = most(&gaps).filter(|g| gaps.iter().filter(|x| (x.0 - g).abs() < 0.1).count() >= 2);
+            let desc = a.about.split(" - ").last().unwrap_or("").trim().to_string();
+            Seen {
+                number: a.number,
+                kind: tool_kind(&a.about),
+                diameter: tool_size(&a.about),
+                name: if desc.is_empty() || desc.contains('=') { String::new() } else { desc },
+                rpm: most(&a.rpm),
+                feed: most(&a.feed),
+                plunge: most(&a.plunge),
+                step_down,
+            }
+        })
+        .collect()
+}
+
+/// The kind of cutter a description names.
+fn tool_kind(s: &str) -> Option<ToolKind> {
+    let s = s.to_lowercase();
+    let has = |w: &[&str]| w.iter().any(|w| s.contains(w));
+    if has(&["ball"]) {
+        Some(ToolKind::Ball)
+    } else if has(&["chamfer", "v-bit", "vbit", "v bit", "v-cutter", "engrav", "spot", "countersink"]) {
+        Some(ToolKind::Chamfer)
+    } else if has(&["drill"]) {
+        Some(ToolKind::Drill)
+    } else if has(&["flat", "end mill", "endmill", "square", "face mill", "surfac"]) {
+        Some(ToolKind::Flat)
+    } else {
+        None
+    }
+}
+
+/// The diameter a description gives, in mm: `D=6`, `6mm`, `0.25in`, `1/4"`.
+fn tool_size(s: &str) -> Option<f64> {
+    let up = s.to_uppercase();
+    if let Some(i) = up.find("D=") {
+        let n: String = up[i + 2..].chars().take_while(|c| c.is_ascii_digit() || *c == '.').collect();
+        return n.parse().ok();
+    }
+    let b = up.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i].is_ascii_digit() || (b[i] == b'.' && b.get(i + 1).is_some_and(u8::is_ascii_digit)) {
+            let start = i;
+            while i < b.len() && (b[i].is_ascii_digit() || matches!(b[i], b'.' | b'/')) {
+                i += 1;
+            }
+            let num = &up[start..i];
+            let unit = up[i..].trim_start();
+            let v = match num.split_once('/') {
+                Some((a, c)) => a.parse::<f64>().ok().zip(c.parse::<f64>().ok()).filter(|p| p.1 != 0.0).map(|p| p.0 / p.1),
+                None => num.parse().ok(),
+            };
+            if let Some(v) = v {
+                if unit.starts_with("MM") {
+                    return Some(v);
+                }
+                if unit.starts_with('"') || unit.starts_with("IN") {
+                    return Some((v * 25.4 * 1000.0).round() / 1000.0);
+                }
+            }
+        } else {
+            i += 1;
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_speeds_and_feeds_back_from_gcode() {
+        let g = "(T1 D=6. CR=0. - ZMIN=-3. - flat end mill)\n(T2 D=3.175 - ball end mill)\nG21 G90\nT1 M6\nS12000 M3\nG0 X0 Y0 Z5\nG1 Z-1 F300\nG1 X50 F1200\nG1 Y50\nG1 Z-2 F300\nG1 X0 F1200\nG1 Y0\nG1 Z-3 F300\nG1 X50 F1200\nG1 Z-3.2\nG1 X0 F1200\nT2 M6 ; second tool\nS18000 M3\nG0 Z5\nG1 Z-0.5 F200\nG2 X10 Y10 I5 J5 F800\nM30\n";
+        let s = from_gcode(g, |_| true);
+        assert_eq!(s.len(), 2);
+        assert_eq!((s[0].number, s[0].kind, s[0].diameter, s[0].name.as_str()), (Some(1), Some(ToolKind::Flat), Some(6.0), "flat end mill"));
+        assert_eq!((s[0].rpm, s[0].feed, s[0].plunge, s[0].step_down), (Some(12000.0), Some(1200.0), Some(300.0), Some(1.0)));
+        assert_eq!((s[1].number, s[1].kind, s[1].diameter, s[1].rpm, s[1].feed, s[1].plunge), (Some(2), Some(ToolKind::Ball), Some(3.175), Some(18000.0), Some(800.0), Some(200.0)));
+        // inches, a plain comment after the change, and no T number at all
+        let s = from_gcode("G20\nT3 M6\n(1/4\" flat endmill)\nS10000\nG1 Z-0.1 F10\nG1 X2 F40\n", |_| true);
+        assert_eq!((s[0].diameter, s[0].feed, s[0].plunge), (Some(6.35), Some(1016.0), Some(254.0)));
+        let s = from_gcode("S9000 M3\nG1 X10 F500\n", |_| true);
+        assert!(from_gcode("G1 X1 F100\n", |_| false).is_empty());
+        assert_eq!((s[0].number, s[0].feed, s[0].step_down), (None, Some(500.0), None));
+    }
 
     #[test]
     fn matches_materials_by_alloy() {

@@ -59,7 +59,8 @@ impl App {
                     ui.close();
                 }
                 if ui.add_enabled(self.sliced.is_some(), egui::Button::new("Save G-code…")).clicked() {
-                    self.export.open = true;
+                    (self.tab, self.overview) = (Tab::Cam, false);
+                    self.go(crate::Step::Export);
                     ui.close();
                 }
             });
@@ -74,8 +75,8 @@ impl App {
                 }
             }
             ui.add_space(12.0);
-            let title = self.project_path.as_ref().and_then(|p| p.file_stem()).or_else(|| self.model_path.as_ref().and_then(|p| p.file_stem())).map_or("Untitled job".to_string(), |s| s.to_string_lossy().into_owned());
-            ui.label(egui::RichText::new(title).color(theme::muted()));
+            // the job tabs share the one bar
+            self.job_tabs(ui);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if theme::icon_button(ui, Icon::Gear, "Settings").clicked() {
                     self.tab = if self.tab == Tab::Settings && !self.overview { Tab::Cam } else { Tab::Settings };
@@ -119,40 +120,13 @@ impl App {
         });
     }
 
-    pub(crate) fn status_bar(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal_centered(|ui| {
-            let [x, y, z] = self.stock.size;
-            ui.small(format!("Stock {x:.1} × {y:.1} × {z:.1} mm"));
-            ui.separator();
-            if let Some(m) = &self.model {
-                let s = m.size();
-                ui.small(format!("{}: {:.2} × {:.2} × {:.2} mm, {} triangles, {} holes", m.name, s[0], s[1], s[2], m.raw.len(), m.holes.len()));
-                ui.separator();
-            }
-            if !self.material.trim().is_empty() {
-                ui.small(format!("Material: {}", self.material));
-                ui.separator();
-            }
-            if let Some(s) = &self.sliced {
-                let (_, _, min) = crate::cam::stats(&s.moves, &s.passes, self.machine().rapid_rate);
-                ui.small(format!("Estimated {}h {:02}m", (min / 60.0) as u32, (min % 60.0).ceil() as u32));
-                if self.stale {
-                    ui.colored_label(theme::warn(), egui::RichText::new("changed since the toolpaths were generated").small());
-                }
-            }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.small("Left drag: orbit · Right drag: pan · Wheel: zoom · Double-click: fit");
-            });
-        });
-    }
-
     /// The tools for the part, as a bar floating at the top of the 3D view: parts and open,
     /// the transforms (each opens its panel below the bar), then undo, redo and fit.
     fn tool_bar(&mut self, ui: &mut egui::Ui, view: Rect) {
         let has = self.model.is_some() && !self.previewing;
         // 10 buttons of 34, 2 apart, two dividers, the frame's margin
         let size = vec2(10.0 * 34.0 + 11.0 * 2.0 + 2.0 * 10.0 + 2.0 * 6.0, 44.0);
-        let area = Rect::from_min_size(pos2(view.center().x - size.x / 2.0, view.top() + 10.0), size);
+        let area = Rect::from_min_size(pos2(view.center().x - size.x / 2.0, view.top() + 60.0), size);
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(area));
         egui::Frame::new().fill(theme::panel()).corner_radius(12.0).stroke(Stroke::new(1.0, theme::line())).inner_margin(5.0).shadow(egui::Shadow { offset: [0, 2], blur: 10, spread: 0, color: Color32::from_black_alpha(30) }).show(&mut child, |ui| {
             ui.horizontal(|ui| {
@@ -199,7 +173,7 @@ impl App {
         if self.previewing {
             return;
         }
-        let area = Rect::from_min_size(view.min + vec2(10.0, 64.0), vec2(250.0, view.height() - 74.0));
+        let area = Rect::from_min_size(view.min + vec2(24.0, 72.0), vec2(250.0, view.height() - 96.0));
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(area));
         let mut close = false;
         egui::Frame::new().fill(theme::panel()).corner_radius(10.0).stroke(Stroke::new(1.0, theme::line())).inner_margin(12.0).shadow(egui::Shadow { offset: [0, 2], blur: 10, spread: 0, color: Color32::from_black_alpha(30) }).show(&mut child, |ui| {
@@ -347,7 +321,20 @@ impl App {
         }
     }
 
-    fn objects_panel(&mut self, ui: &mut egui::Ui) {
+    /// A DXF's depth, and whether its outlines are pockets.
+    pub(crate) fn dxf_ui(&mut self, ui: &mut egui::Ui) {
+        let Some(m) = &mut self.model else { return };
+        let Some(d) = &mut m.dxf else { return };
+        let mut again = num(ui, "Cut depth", &mut d.depth, 0.1..=200.0, " mm");
+        again |= ui.checkbox(&mut d.pockets, "Outlines are pockets (cut inside them)").changed();
+        if again {
+            m.base.0 = io::extrude(&d.loops, d.depth, d.pockets, 0.1);
+            m.reapply();
+            self.dirty = true;
+        }
+    }
+
+    pub(crate) fn objects_panel(&mut self, ui: &mut egui::Ui) {
         let Some(m) = &mut self.model else {
             ui.label("No part yet.");
             if ui.button("Open a model…").clicked() {
@@ -366,18 +353,12 @@ impl App {
         if let Some(fs) = &m.setup {
             ui.small(format!("Whole setup from the file: {}", fs.roles));
         }
-        if let Some(d) = &mut m.dxf {
+        if let Some(d) = &m.dxf {
             ui.separator();
             if !d.units_stated {
                 ui.colored_label(theme::warn(), "The DXF states no units: read as mm.");
             }
-            let mut again = num(ui, "Cut depth", &mut d.depth, 0.1..=200.0, " mm");
-            again |= ui.checkbox(&mut d.pockets, "Outlines are pockets (cut inside them)").changed();
-            if again {
-                m.base.0 = io::extrude(&d.loops, d.depth, d.pockets, 0.1);
-                m.reapply();
-                self.dirty = true;
-            }
+            self.dxf_ui(ui);
         }
         ui.separator();
         if let Some(h) = &self.holder {
@@ -454,20 +435,7 @@ impl App {
         if self.previewing {
             self.playback_bar(ui, rect);
         }
-        if self.model.is_none() {
-            let r = Rect::from_center_size(rect.center(), vec2(360.0, 150.0));
-            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(r));
-            egui::Frame::new().fill(theme::panel()).corner_radius(12.0).stroke(Stroke::new(1.0, theme::line())).inner_margin(18.0).show(&mut child, |ui| {
-                ui.vertical_centered(|ui| {
-                    ui.label(egui::RichText::new("Drop a model here").size(18.0).strong());
-                    ui.weak("STL, STEP, IGES, OBJ, 3MF, glTF or DXF");
-                    ui.add_space(8.0);
-                    if theme::primary(ui, true, "Open a model…").clicked() {
-                        self.open_model_dialog();
-                    }
-                });
-            });
-        }
+        self.step_overlays(ui, rect);
         // files dropped on the window
         let dropped: Vec<std::path::PathBuf> = ui.ctx().input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).filter(|p| !p.as_os_str().is_empty()).collect());
         if let Some(p) = dropped.first() {
@@ -604,67 +572,14 @@ impl App {
         }
     }
 
-    /// The right-hand panel: preview, an operation being edited, or Setup and Operations.
-    pub(crate) fn cam_panel(&mut self, ui: &mut egui::Ui) {
-        let actions = egui::Frame::new().inner_margin(egui::Margin::symmetric(0, 8));
-        egui::Panel::bottom("actions").frame(actions).show_separator_line(true).show(ui, |ui| self.action_buttons(ui));
-        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            if self.previewing {
-                self.preview_panel(ui);
-            } else if let Some(i) = self.editing.filter(|&i| i < self.ops.len()) {
-                self.op_editor(ui, i);
-            } else {
-                self.setup_ui(ui);
-                ui.add_space(8.0);
-                self.operations_ui(ui);
-            }
-        });
-    }
-
-    fn action_buttons(&mut self, ui: &mut egui::Ui) {
-        let can = self.model.is_some() && self.slicing.is_none() && self.ops.iter().any(|o| o.enabled);
-        let half = (ui.available_width() - 8.0) / 2.0;
-        ui.horizontal(|ui| {
-            let auto = ui.add_enabled(self.model.is_some() && !self.previewing, egui::Button::new("Suggest steps").min_size(vec2(half, 30.0)));
-            if auto.on_hover_text("Choose the cutting steps from the part and this machine's tools").clicked() {
-                self.auto();
-            }
-            let label = if self.sliced.is_none() { "Generate toolpaths" } else { "Update toolpaths" };
-            let b = if self.stale || self.sliced.is_none() {
-                egui::Button::new(egui::RichText::new(label).color(theme::on_accent()).strong()).fill(if can { theme::accent() } else { theme::muted() })
-            } else {
-                egui::Button::new(label)
-            };
-            if ui.add_enabled(can, b.min_size(vec2(half, 30.0))).clicked() {
-                self.slice();
-            }
-        });
-        ui.horizontal(|ui| {
-            let have = self.sliced.is_some();
-            let label = if self.previewing { "Edit job" } else { "Simulate" };
-            if ui.add_enabled(have, egui::Button::new(label).min_size(vec2(half, 30.0))).clicked() {
-                if self.previewing {
-                    self.exit_preview();
-                } else {
-                    (self.previewing, self.dirty, self.editing) = (true, true, None);
-                }
-            }
-            let ex = egui::Button::new(egui::RichText::new("Save G-code").color(theme::or_light(Color32::WHITE, |p| p.panel)).strong()).fill(if have { theme::ink() } else { theme::muted() });
-            if ui.add_enabled(have, ex.min_size(vec2(half, 30.0))).clicked() {
-                self.export.open = true;
-            }
-        });
-    }
-
-    /// Machine, material, stock and what holds it.
-    fn setup_ui(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            theme::draw(ui.painter(), Rect::from_min_size(ui.cursor().min + vec2(0.0, 2.0), vec2(18.0, 18.0)), Icon::Setup, theme::accent());
-            ui.add_space(24.0);
-            ui.heading("Job setup");
-        });
+    /// One row of the Setup step: the sides and which way up (0), the material and stock (1),
+    /// what holds it (2), or the heights and accuracy (3).
+    pub(crate) fn setup_ui(&mut self, ui: &mut egui::Ui, row: usize) {
         let mut changed = false;
-        egui::CollapsingHeader::new(egui::RichText::new("Stock").strong()).default_open(true).show(ui, |ui| {
+        if row == 0 {
+            self.sides_ui(ui);
+        }
+        if row == 1 {
             // material: family, then grade
             let (fam, _) = library::find(&self.materials, &self.material).map_or((None, None), |(f, g)| (Some(f.name.clone()), Some(g.name.clone())));
             ui.horizontal(|ui| {
@@ -784,16 +699,16 @@ impl App {
                     ui.small("The stock sits on the spoilboard, so nothing cuts through it: the part stays joined to the stock below it; cut it off after.");
                 }
             }
-        });
-        egui::CollapsingHeader::new(egui::RichText::new("Workholding").strong()).default_open(!self.stock.jaws.is_empty() || self.holder.is_some()).show(ui, |ui| {
+        }
+        if row == 2 {
             changed |= self.workholding_ui(ui);
-        });
-        egui::CollapsingHeader::new(egui::RichText::new("Heights and accuracy").strong()).show(ui, |ui| {
+        }
+        if row == 3 {
             changed |= num(ui, "Safe height above the work", &mut self.stock.safe_z, 0.5..=100.0, " mm");
             changed |= num(ui, "Keep away from the vise", &mut self.stock.vise_gap, 0.0..=50.0, " mm");
             changed |= num(ui, "Resolution", &mut self.stock.res, 0.02..=2.0, " mm");
             ui.small("Height map cell size. Smaller is more accurate and slower.");
-        });
+        }
         if changed {
             self.dirty = true;
         }
