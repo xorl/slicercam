@@ -166,15 +166,27 @@ pub struct Area {
 
 /// The top face, pockets, steps and outside walls of a part, Z up, from a top-down picture of it.
 pub(crate) fn areas(tris: &[crate::cam::Tri]) -> Vec<Area> {
-    look(tris).0
+    look(tris).areas
 }
 
-/// [`areas`], and the round holes among them for a part with no exact faces: through holes,
-/// and blind ones with flat bottoms, each kept only when its wall's corners lie on a circle.
-pub(crate) fn look(tris: &[crate::cam::Tri]) -> (Vec<Area>, Vec<crate::cam::Hole>) {
+/// What a part with no exact faces shows from its triangles alone.
+#[derive(Default)]
+pub(crate) struct Look {
+    pub areas: Vec<Area>,
+    /// Through holes, and blind ones with flat bottoms, each kept only when its wall's corners
+    /// lie on a circle.
+    pub holes: Vec<crate::cam::Hole>,
+    /// Countersinks round those holes' tops.
+    pub cones: Vec<crate::cam::Cone>,
+    /// Rounded inside corners of the walls.
+    pub corners: Vec<crate::cam::Hole>,
+}
+
+/// [`areas`], and the holes, countersinks and rounded inside corners of a part with no exact faces.
+pub(crate) fn look(tris: &[crate::cam::Tri]) -> Look {
     use std::collections::HashMap;
     if tris.is_empty() {
-        return (Vec::new(), Vec::new());
+        return Look::default();
     }
     let (lo, hi) = crate::bbox(tris);
     let normal = |t: &crate::cam::Tri| {
@@ -299,36 +311,8 @@ pub(crate) fn look(tris: &[crate::cam::Tri]) -> (Vec<Area>, Vec<crate::cam::Hole
         if near.len() < 8 {
             return None;
         }
-        // least squares: x² + y² + Dx + Ey + F = 0, about c to keep the numbers small
-        let (mut m, mut v) = ([[0.0f64; 3]; 3], [0.0f64; 3]);
-        for p in &near {
-            let (x, y) = (p[0] - c[0], p[1] - c[1]);
-            let row = [x, y, 1.0];
-            for i in 0..3 {
-                for j in 0..3 {
-                    m[i][j] += row[i] * row[j];
-                }
-                v[i] -= row[i] * (x * x + y * y);
-            }
-        }
-        let det = |m: &[[f64; 3]; 3]| m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1]) - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0]) + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0]);
-        let d = det(&m);
-        if d.abs() < 1e-12 {
-            return None;
-        }
-        let solve = |k: usize| {
-            let mut a = m;
-            for i in 0..3 {
-                a[i][k] = v[i];
-            }
-            det(&a) / d
-        };
-        let (dd, ee, ff) = (solve(0), solve(1), solve(2));
-        let (cx, cy) = (-dd / 2.0, -ee / 2.0);
-        let r = (cx * cx + cy * cy - ff).sqrt();
-        if !r.is_finite() || r < 0.25 || near.iter().any(|p| ((p[0] - c[0] - cx).hypot(p[1] - c[1] - cy) - r).abs() > (0.02 * r).max(0.02)) {
-            return None;
-        }
+        let ([x, y], r) = circle(&near.iter().map(|p| [p[0], p[1]]).collect::<Vec<_>>()).filter(|f| f.1 >= 0.25)?;
+        let (cx, cy) = (x - c[0], y - c[1]);
         // all the way round: no gap wider than a sixth of a turn between corners
         let mut ang: Vec<f64> = near.iter().map(|p| (p[1] - c[1] - cy).atan2(p[0] - c[0] - cx)).collect();
         ang.sort_by(f64::total_cmp);
@@ -399,7 +383,181 @@ pub(crate) fn look(tris: &[crate::cam::Tri]) -> (Vec<Area>, Vec<crate::cam::Hole
         out.push(Area { spot: Spot::Outside, depth: 0.0, n: 1, tris: walls, size: s });
     }
     out.sort_by(|a, b| (a.spot as u8, a.depth).partial_cmp(&(b.spot as u8, b.depth)).unwrap_or(std::cmp::Ordering::Equal));
-    (out, holes)
+    // countersinks: the sloped faces round a hole's top, their corners' distance from its axis
+    // growing in a straight line with height
+    let mut cones = Vec::new();
+    for h in &holes {
+        let r = h.d / 2.0;
+        let pts: Vec<[f64; 3]> = tris
+            .iter()
+            .filter(|t| (0.1..0.99).contains(&normal(t).0[2]))
+            .flatten()
+            .filter(|p| p[2] >= h.top - 0.01 && (p[0] - h.at[0]).hypot(p[1] - h.at[1]) < 4.0 * r + 1.0)
+            .copied()
+            .collect();
+        if pts.len() < 8 {
+            continue;
+        }
+        let dist = |p: &[f64; 3]| (p[0] - h.at[0]).hypot(p[1] - h.at[1]);
+        let n = pts.len() as f64;
+        let (mz, md) = (pts.iter().map(|p| p[2]).sum::<f64>() / n, pts.iter().map(dist).sum::<f64>() / n);
+        let (sxy, sxx) = pts.iter().fold((0.0, 0.0), |(a, b), p| (a + (p[2] - mz) * (dist(p) - md), b + (p[2] - mz).powi(2)));
+        if sxx < 1e-9 {
+            continue;
+        }
+        let k = sxy / sxx;
+        let half = k.atan().to_degrees();
+        let off = |p: &[f64; 3]| (dist(p) - (md + k * (p[2] - mz))).abs();
+        let mut ang: Vec<f64> = pts.iter().map(|p| (p[1] - h.at[1]).atan2(p[0] - h.at[0])).collect();
+        ang.sort_by(f64::total_cmp);
+        let gap = ang.windows(2).map(|w| w[1] - w[0]).fold(ang[0] + std::f64::consts::TAU - ang[ang.len() - 1], f64::max);
+        if (1.0..89.0).contains(&half) && gap <= std::f64::consts::TAU / 6.0 && pts.iter().all(|p| off(p) < (0.02 * r).max(0.03)) {
+            let (bottom, top) = pts.iter().fold((f64::MAX, f64::MIN), |(a, b), p| (a.min(p[2]), b.max(p[2])));
+            cones.push(crate::cam::Cone { at: h.at, apex: mz - md / k, half_angle: half, bottom, top });
+        }
+    }
+    let corners = inside_corners(tris, &holes);
+    Look { areas: out, holes, cones, corners }
+}
+
+/// The circle nearest `pts` in least squares, when every point lies within 2% of its radius
+/// (0.02 mm for small ones).
+fn circle(pts: &[[f64; 2]]) -> Option<([f64; 2], f64)> {
+    if pts.len() < 3 {
+        return None;
+    }
+    // x² + y² + Dx + Ey + F = 0, about the points' mean to keep the numbers small
+    let n = pts.len() as f64;
+    let c = [pts.iter().map(|p| p[0]).sum::<f64>() / n, pts.iter().map(|p| p[1]).sum::<f64>() / n];
+    let (mut m, mut v) = ([[0.0f64; 3]; 3], [0.0f64; 3]);
+    for p in pts {
+        let (x, y) = (p[0] - c[0], p[1] - c[1]);
+        let row = [x, y, 1.0];
+        for i in 0..3 {
+            for j in 0..3 {
+                m[i][j] += row[i] * row[j];
+            }
+            v[i] -= row[i] * (x * x + y * y);
+        }
+    }
+    let det = |m: &[[f64; 3]; 3]| m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1]) - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0]) + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0]);
+    let d = det(&m);
+    if d.abs() < 1e-12 {
+        return None;
+    }
+    let solve = |k: usize| {
+        let mut a = m;
+        for i in 0..3 {
+            a[i][k] = v[i];
+        }
+        det(&a) / d
+    };
+    let (cx, cy) = (-solve(0) / 2.0, -solve(1) / 2.0);
+    let r = (cx * cx + cy * cy - solve(2)).sqrt();
+    let on = |p: &[f64; 2]| ((p[0] - c[0] - cx).hypot(p[1] - c[1] - cy) - r).abs() <= (0.02 * r).max(0.02);
+    (r.is_finite() && pts.iter().all(on)).then_some(([c[0] + cx, c[1] + cy], r))
+}
+
+/// Rounded inside corners from the walls' footprints: runs of small turns towards the open side,
+/// each corner's radius from its facets' length and turn. Square corners, single bends and the
+/// holes' own walls are left out.
+fn inside_corners(tris: &[crate::cam::Tri], holes: &[crate::cam::Hole]) -> Vec<crate::cam::Hole> {
+    use std::collections::HashMap;
+    let key = |p: [f64; 2]| [(p[0] * 1000.0).round() as i64, (p[1] * 1000.0).round() as i64];
+    // each wall's footprint once: its two ends, the way it faces, and the heights it spans
+    let mut segs: HashMap<([i64; 2], [i64; 2]), ([[f64; 2]; 2], [f64; 2], f64, f64)> = HashMap::new();
+    for t in tris {
+        let (u, v) = ([t[1][0] - t[0][0], t[1][1] - t[0][1], t[1][2] - t[0][2]], [t[2][0] - t[0][0], t[2][1] - t[0][1], t[2][2] - t[0][2]]);
+        let c = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]];
+        let l = (c[0] * c[0] + c[1] * c[1] + c[2] * c[2]).sqrt();
+        if l < 1e-12 || (c[2] / l).abs() > 0.05 {
+            continue;
+        }
+        let n = [c[0] / l, c[1] / l];
+        let nl = n[0].hypot(n[1]);
+        let n = [n[0] / nl, n[1] / nl];
+        // the two corners farthest apart across the wall
+        let p: Vec<[f64; 2]> = t.iter().map(|p| [p[0], p[1]]).collect();
+        let far = [(0, 1), (0, 2), (1, 2)].into_iter().max_by(|a, b| {
+            let d = |(i, j): (usize, usize)| (p[i][0] - p[j][0]).hypot(p[i][1] - p[j][1]);
+            d(*a).total_cmp(&d(*b))
+        });
+        let Some((i, j)) = far else { continue };
+        if (p[i][0] - p[j][0]).hypot(p[i][1] - p[j][1]) < 1e-4 {
+            continue;
+        }
+        let (a, b) = if key(p[i]) <= key(p[j]) { (p[i], p[j]) } else { (p[j], p[i]) };
+        let (lo, hi) = (t[0][2].min(t[1][2]).min(t[2][2]), t[0][2].max(t[1][2]).max(t[2][2]));
+        let e = segs.entry((key(a), key(b))).or_insert(([a, b], n, lo, hi));
+        (e.2, e.3) = (e.2.min(lo), e.3.max(hi));
+    }
+    let segs: Vec<_> = segs.into_values().collect();
+    let mut at: HashMap<[i64; 2], Vec<usize>> = HashMap::new();
+    for (i, s) in segs.iter().enumerate() {
+        for p in s.0 {
+            at.entry(key(p)).or_default().push(i);
+        }
+    }
+    // each bend: where its arc's centre is, the radius, the heights, and its three corners
+    let mut bends: Vec<([f64; 2], f64, f64, f64, [[f64; 2]; 3])> = Vec::new();
+    for (k, s) in &at {
+        let [i, j] = s[..] else { continue };
+        let ((sa, na, la, ha), (sb, nb, lb, hb)) = (&segs[i], &segs[j]);
+        let v = if key(sa[0]) == *k { sa[0] } else { sa[1] };
+        let other = |s: &[[f64; 2]; 2]| if key(s[0]) == *k { s[1] } else { s[0] };
+        let (a, b) = (other(sa), other(sb));
+        // towards the open side: the other wall lies in front of this one
+        if na[0] * (b[0] - v[0]) + na[1] * (b[1] - v[1]) <= 1e-6 {
+            continue;
+        }
+        let turn = (na[0] * nb[0] + na[1] * nb[1]).clamp(-1.0, 1.0).acos();
+        if !(0.5f64.to_radians()..46f64.to_radians()).contains(&turn) {
+            continue;
+        }
+        // an arc's facets are alike: a facet meeting a long wall is where the arc ends
+        let (l1, l2) = ((a[0] - v[0]).hypot(a[1] - v[1]), (b[0] - v[0]).hypot(b[1] - v[1]));
+        if l1 > 2.0 * l2 || l2 > 2.0 * l1 {
+            continue;
+        }
+        let len = (l1 + l2) / 2.0;
+        let r = len / (2.0 * (turn / 2.0).sin());
+        let (mx, my) = (na[0] + nb[0], na[1] + nb[1]);
+        let ml = mx.hypot(my);
+        bends.push(([v[0] + mx / ml * r, v[1] + my / ml * r], r, la.min(*lb), ha.max(*hb), [a, v, b]));
+    }
+    // an arc is two bends or more about one centre, its corners on one circle; a hole's own wall
+    // is not a corner, nor is a sliver of wall
+    let near = |c: [f64; 2], r: f64, at: [f64; 2], r2: f64| (at[0] - c[0]).hypot(at[1] - c[1]) < 0.15 * r + 0.05 && (r2 - r).abs() < 0.15 * r + 0.02;
+    let mut groups: Vec<([f64; 2], f64, f64, f64, Vec<[f64; 2]>, usize)> = Vec::new();
+    for (c, r, lo, hi, pts) in bends {
+        if holes.iter().any(|h| near(c, r, h.at, h.d / 2.0)) {
+            continue;
+        }
+        match groups.iter_mut().find(|g| near(g.0, g.1, c, r)) {
+            Some(g) => {
+                (g.2, g.3, g.5) = (g.2.min(lo), g.3.max(hi), g.5 + 1);
+                g.4.extend(pts);
+            }
+            None => groups.push((c, r, lo, hi, pts.to_vec(), 1)),
+        }
+    }
+    groups
+        .into_iter()
+        .filter(|g| g.5 >= 2 && g.3 - g.2 >= 0.1)
+        .filter_map(|(_, _, lo, hi, mut pts, _)| {
+            pts.sort_by(|a, b| a[0].total_cmp(&b[0]).then(a[1].total_cmp(&b[1])));
+            pts.dedup_by(|a, b| (a[0] - b[0]).hypot(a[1] - b[1]) < 1e-4);
+            let (at, r) = circle(&pts)?;
+            (!holes.iter().any(|h| near(at, r, h.at, h.d / 2.0))).then_some(crate::cam::Hole { at, d: 2.0 * r, top: hi, bottom: lo })
+        })
+        .fold(Vec::new(), |mut out: Vec<crate::cam::Hole>, c| {
+            // one corner found twice, at different heights
+            match out.iter_mut().find(|o| (o.at[0] - c.at[0]).hypot(o.at[1] - c.at[1]) < 0.05 && (o.d - c.d).abs() < 0.02 * c.d) {
+                Some(o) => (o.top, o.bottom) = (o.top.max(c.top), o.bottom.min(c.bottom)),
+                None => out.push(c),
+            }
+            out
+        })
 }
 
 /// The part's features with how many there are of each: holes by diameter, smallest first,
@@ -1099,7 +1257,8 @@ mod tests {
         let outer = &found[3].tris;
         assert!(outer.iter().all(|&i| part[i].iter().all(|p| p[0] < 1e-9 || p[0] > 80.0 - 1e-9 || p[1] < 1e-9 || p[1] > 60.0 - 1e-9)));
         assert_eq!(feature_tris(&part, &Setup::default(), &Feature::Area(1), &found).len(), found[1].tris.len());
-        assert!(look(&part).1.is_empty(), "no round holes in a square pocket");
+        let l = look(&part);
+        assert!(l.holes.is_empty() && l.corners.is_empty(), "no round holes or rounded corners in a square pocket");
     }
 
     /// A plate with a round wall of `n` sides at `at`, radius `r`, `depth` deep from the top (10:
@@ -1150,10 +1309,64 @@ mod tests {
         out
     }
 
+    /// The walls of a pocket `w` by `h`, its corners rounded to `r` in `n` facets each, facing in.
+    fn rounded_pocket_walls(w: f64, h: f64, r: f64, n: usize) -> Vec<crate::cam::Tri> {
+        let mut ring: Vec<[f64; 2]> = Vec::new();
+        for (q, c) in [[w - r, r], [w - r, h - r], [r, h - r], [r, r]].iter().enumerate() {
+            for k in 0..=n {
+                let a = (q as f64 - 1.0) * std::f64::consts::FRAC_PI_2 + k as f64 * std::f64::consts::FRAC_PI_2 / n as f64;
+                ring.push([c[0] + r * a.cos(), c[1] + r * a.sin()]);
+            }
+        }
+        // going round anticlockwise, the pocket on the left: facing it means facing left
+        (0..ring.len())
+            .flat_map(|k| {
+                let (a, b) = (ring[k], ring[(k + 1) % ring.len()]);
+                [[[a[0], a[1], 5.0], [a[0], a[1], 10.0], [b[0], b[1], 10.0]], [[a[0], a[1], 5.0], [b[0], b[1], 10.0], [b[0], b[1], 5.0]]]
+            })
+            .filter(|t| (t[0][0] - t[2][0]).hypot(t[0][1] - t[2][1]) > 1e-9)
+            .collect()
+    }
+
+    #[test]
+    fn finds_rounded_inside_corners() {
+        let walls = rounded_pocket_walls(30.0, 20.0, 3.0, 6);
+        let mut c = inside_corners(&walls, &[]);
+        c.sort_by(|a, b| (a.at[0], a.at[1]).partial_cmp(&(b.at[0], b.at[1])).unwrap());
+        assert_eq!(c.len(), 4, "{c:?}");
+        for (h, at) in c.iter().zip([[3.0, 3.0], [3.0, 17.0], [27.0, 3.0], [27.0, 17.0]]) {
+            assert!((h.d - 6.0).abs() < 1e-6 && (h.at[0] - at[0]).abs() < 1e-6 && (h.at[1] - at[1]).abs() < 1e-6 && h.bottom == 5.0 && h.top == 10.0, "{h:?}");
+        }
+        // a round hole of the same size is a hole, not four corners
+        let hole = crate::cam::Hole { at: [3.0, 3.0], d: 6.0, top: 10.0, bottom: 5.0 };
+        assert_eq!(inside_corners(&walls, &[hole]).len(), 3);
+    }
+
+    #[test]
+    fn finds_a_countersink_round_a_mesh_hole() {
+        // a 90° countersink widening the 8 mm hole to 12 mm across
+        let mut part = plate_with_hole([30.0, 20.0], 4.0, 10.0, 48);
+        let n = 48;
+        for k in 0..n {
+            let (a0, a1) = (k as f64 * std::f64::consts::TAU / n as f64, (k + 1) as f64 * std::f64::consts::TAU / n as f64);
+            let p = |a: f64, r: f64, z: f64| [30.0 + r * a.cos(), 20.0 + r * a.sin(), z];
+            // facing up and in: from the hole's edge at Z 10 to 6 mm out at Z 12
+            part.push([p(a0, 4.0, 10.0), p(a1, 6.0, 12.0), p(a1, 4.0, 10.0)]);
+            part.push([p(a0, 4.0, 10.0), p(a0, 6.0, 12.0), p(a1, 6.0, 12.0)]);
+        }
+        let l = look(&part);
+        assert_eq!(l.holes.len(), 1);
+        assert_eq!(l.cones.len(), 1, "{:?}", l.holes);
+        let c = &l.cones[0];
+        assert!((c.half_angle - 45.0).abs() < 1e-6 && (c.apex - 6.0).abs() < 1e-6 && c.bottom == 10.0 && c.top == 12.0, "{c:?}");
+    }
+
     #[test]
     fn finds_round_holes_in_a_mesh() {
         for (depth, n) in [(10.0, 48), (4.0, 32)] {
-            let (_, holes) = look(&plate_with_hole([30.0, 20.0], 4.0, depth, n));
+            let l = look(&plate_with_hole([30.0, 20.0], 4.0, depth, n));
+            assert!(l.corners.is_empty(), "a hole's wall is not a corner");
+            let holes = l.holes;
             assert_eq!(holes.len(), 1, "depth {depth}");
             let h = &holes[0];
             assert!((h.at[0] - 30.0).abs() < 0.01 && (h.at[1] - 20.0).abs() < 0.01, "{h:?}");

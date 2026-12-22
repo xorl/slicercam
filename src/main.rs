@@ -346,7 +346,8 @@ impl Model {
         if self.dxf.is_some() {
             self.areas = Vec::new();
         } else if self.mesh {
-            (self.areas, self.holes) = steps::look(&self.raw);
+            let l = steps::look(&self.raw);
+            (self.areas, self.holes, self.cones, self.corners) = (l.areas, l.holes, l.cones, l.corners);
         } else {
             self.areas = steps::areas(&self.raw);
         }
@@ -1219,6 +1220,8 @@ impl Default for App {
         if settings.theme.is_empty() {
             settings.theme = if new { "petrol" } else if settings.dark { "dark" } else { "light" }.into();
         }
+        // a theme saved under the id it had before it was renamed
+        settings.theme = theme::find(&settings.theme).0.into();
         if new {
             // kept, so the next start is not taken for an existing install's
             let _ = std::fs::create_dir_all(tools::dir()).and_then(|_| std::fs::write(settings_file(), serde_json::to_vec_pretty(&settings).unwrap_or_default()));

@@ -89,6 +89,7 @@ fn catalog() -> Value {
             "model": {"type": "string", "description": "Absolute path."},
             "out": {"type": "string", "description": "Absolute path for the G-code."},
             "tool_changes": {"type": "string", "enum": ["m6", "split"], "description": "m6 (default): one file with Tn M6 (gSender). split: one file per tool, named out_T1.nc and so on."},
+            "pace": {"type": "object", "description": "A job's Careful or Quick pace: feeds (and plunges) and step-downs as percentages of what the tools' data and the operations settle; step-downs never deeper than the flutes. Leave out for the data as it is.", "properties": {"feed": {"type": "number"}, "step_down": {"type": "number"}}},
             "ops": {"type": "array", "description": "Leave out to plan them from the part: face, bulk rough with the biggest flat, rest rough with smaller flats, waterline the walls, then a ball or flat finish, from the machine's tools with complete data for the material.", "items": {"type": "object", "required": ["kind", "tool"], "properties": {
                 "kind": {"type": "string", "enum": ["face", "rough", "waterline", "finish", "drill", "bore", "chamfer", "contour"], "description": "drill: holes of the drill's size; bore: helical, holes bigger than the end mill; chamfer: countersinks of the V tool's angle; contour: cut out round the outline over the tabs."},
                 "shallow_only": {"type": "boolean", "description": "Finish: skip walls steeper than 45° (left to a waterline)."},
@@ -251,7 +252,11 @@ fn slice(a: &Value) -> Result<String, String> {
         Some(o) => (parse(o.clone(), "ops")?, Vec::new()),
         None => tools::auto_ops(&m, material, &part, &avoid, &setup)?,
     };
-    let passes = tools::resolve(&m, material, &ops)?;
+    let pace = a.get("pace").map(|p| [p.get("feed").and_then(Value::as_f64).unwrap_or(100.0), p.get("step_down").and_then(Value::as_f64).unwrap_or(100.0)]);
+    if pace.is_some_and(|p| p.iter().any(|v| *v <= 0.0)) {
+        return Err("pace percentages must be above 0".into());
+    }
+    let passes = tools::paced(tools::resolve(&m, material, &ops)?, pace);
     let flag = |k: &str| a.get(k).and_then(Value::as_bool).unwrap_or(false);
     // tabs: true for sizes from the part, or {style, per_side, width, height}
     let tabs = match a.get("tabs") {
@@ -274,7 +279,7 @@ fn slice(a: &Value) -> Result<String, String> {
             if let Some(s) = &model.setup {
                 avoid.extend(s.holder.work(dims));
             }
-            sides.push(crate::setups::prepare(st, &part, &setup, avoid, tools::resolve(&m, material, &st.ops)?));
+            sides.push(crate::setups::prepare(st, &part, &setup, avoid, tools::paced(tools::resolve(&m, material, &st.ops)?, pace)));
         }
     }
     let sliced = crate::slice_job(&part, &avoid, &setup, passes, &model.name, tabs, flag("two_sided"), sides)?;

@@ -4,6 +4,7 @@
 
 --set   JSON merged into every enabled cutting step (to compare settings)
 --sides scan for side setups (holes and openings running sideways)
+A job saved at a Careful or Quick pace is sliced at that pace's percentages.
 Prints the server's summary: cut length, time, order, warnings, setups.
 """
 import argparse, json, pathlib, subprocess, sys
@@ -28,6 +29,9 @@ call = {
     "two_sided": job.get("two_sided", False) or args.two_sided, "force_through": job["stock"].get("force_through", False),
     "side_setups": args.sides or bool(job.get("setups")),
 }
+# the pace the job was saved at, as the app cut it then
+if job.get("pace_by"):
+    call["pace"] = {"feed": job["pace_by"][0], "step_down": job["pace_by"][1]}
 msgs = [
     {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "slice_job", "version": "1"}}},
     {"jsonrpc": "2.0", "method": "notifications/initialized"},
