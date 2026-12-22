@@ -63,8 +63,21 @@ info-plist-path = "packaging/Info.plist"
 # Ad-hoc signed; the release workflow puts your own certificate's name here when it has one.
 signing-identity = "-"
 
+# The installers' artwork comes from scripts/installer-art.py; the icon positions match its layout.
+[package.metadata.packager.dmg]
+background = "packaging/installer/dmg-background.png"
+window-size = { width = 660, height = 400 }
+app-position = { x = 170, y = 230 }
+app-folder-position = { x = 490, y = 230 }
+
 [package.metadata.packager.nsis]
 installer-icon = "packaging/icons/icon.ico"
+header-image = "packaging/installer/nsis-header.bmp"
+sidebar-image = "packaging/installer/nsis-sidebar.bmp"
+
+[package.metadata.packager.wix]
+banner-path = "packaging/installer/wix-banner.bmp"
+dialog-image-path = "packaging/installer/wix-dialog.bmp"
 
 # SolidCraft's viewport callbacks need its patched egui, as its own workspace does.
 [patch.crates-io]
