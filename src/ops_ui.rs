@@ -363,7 +363,7 @@ impl App {
             self.editing = Some(i);
         }
         ui.add_space(6.0);
-        egui::CollapsingHeader::new("Cut order and settled numbers").show(ui, |ui| match tools::resolve(&self.kit(), &self.material, &self.active_ops()) {
+        egui::CollapsingHeader::new("Cut order and settled numbers").show(ui, |ui| match self.passes(&self.active_ops()) {
             Ok(passes) => {
                 ui.small("Each tool does all its work before the next tool change.");
                 let mut last = 0;

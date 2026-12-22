@@ -296,6 +296,20 @@ fn ready<'a>(m: &Machine, material: &str, depth: f64, t: &'a Tool, op: OpKind, s
     (enters && fits && full && t.diameter > 0.0).then_some(r)
 }
 
+/// `passes` at a pace: feeds and plunges at `by[0]` percent of the data's, step-downs at `by[1]`
+/// percent but never deeper than the flutes reach.
+pub fn paced(mut passes: Vec<Pass>, by: Option<[f64; 2]>) -> Vec<Pass> {
+    let Some([f, d]) = by else { return passes };
+    for p in &mut passes {
+        (p.feed, p.plunge) = (p.feed * f / 100.0, p.plunge * f / 100.0);
+        p.step_down *= d / 100.0;
+        if let Some(l) = p.flute_len {
+            p.step_down = p.step_down.min(l);
+        }
+    }
+    passes
+}
+
 /// The biggest flat end mill on `m` small enough for inside corners of radius `r`, with complete
 /// waterline data for `material` reaching `depth`.
 pub fn corner_tool<'a>(m: &'a Machine, material: &str, depth: f64, r: f64) -> Option<&'a Tool> {
@@ -952,6 +966,17 @@ fn tool_size(s: &str) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pace_scales_feeds_and_layers_within_the_flutes() {
+        let mut m = Machine::new("m");
+        m.tools = vec![Tool { flute_len: Some(3.0), cutting: vec![Cutting { material: ANY.into(), feed: 1000.0, plunge: Some(200.0), rpm: 10000.0, step_down: Some(2.0), stepover: Some(2.0), ..Default::default() }], center_cutting: Some(true), name: "6mm".into(), diameter: 6.0, ..Default::default() }];
+        let passes = resolve(&m, "oak", &[Op::new(OpKind::Rough, "6mm")]).unwrap();
+        assert_eq!(paced(passes.clone(), None), passes);
+        let p = &paced(passes.clone(), Some([80.0, 50.0]))[0];
+        assert_eq!((p.feed, p.plunge, p.step_down, p.rpm), (800.0, 160.0, 1.0, passes[0].rpm));
+        assert_eq!(paced(passes, Some([100.0, 300.0]))[0].step_down, 3.0, "no deeper than the flutes");
+    }
 
     #[test]
     fn reads_speeds_and_feeds_back_from_gcode() {

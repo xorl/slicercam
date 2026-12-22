@@ -9,7 +9,7 @@ use crate::{AfterMake, App, Step, Xf};
 use egui::{Align2, FontId, Pos2, Rect, Sense, Stroke, pos2, vec2};
 
 const STEPS: [(Step, &str); 4] = [(Step::Import, "Import"), (Step::Setup, "Setup"), (Step::Paths, "Paths"), (Step::Export, "Export")];
-const SETUP_ROWS: [&str; 4] = ["Facing up", "Stock", "Held in", "Heights and accuracy"];
+const SETUP_ROWS: [&str; 5] = ["Facing up", "Stock", "Held in", "Heights and accuracy", "Pace"];
 const EDGE: f32 = 24.0;
 const LIST_W: f32 = 316.0;
 const CARD_W: f32 = 300.0;
@@ -160,13 +160,21 @@ pub struct Area {
     pub n: usize,
     /// Indices into the part's triangles.
     pub tris: Vec<usize>,
+    /// mm²
+    pub size: f64,
 }
 
 /// The top face, pockets, steps and outside walls of a part, Z up, from a top-down picture of it.
 pub(crate) fn areas(tris: &[crate::cam::Tri]) -> Vec<Area> {
+    look(tris).0
+}
+
+/// [`areas`], and the round holes among them for a part with no exact faces: through holes,
+/// and blind ones with flat bottoms, each kept only when its wall's corners lie on a circle.
+pub(crate) fn look(tris: &[crate::cam::Tri]) -> (Vec<Area>, Vec<crate::cam::Hole>) {
     use std::collections::HashMap;
     if tris.is_empty() {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     }
     let (lo, hi) = crate::bbox(tris);
     let normal = |t: &crate::cam::Tri| {
@@ -263,15 +271,89 @@ pub(crate) fn areas(tris: &[crate::cam::Tri]) -> Vec<Area> {
     }
     let mut groups: Vec<Vec<usize>> = groups.into_values().collect();
     groups.sort_by_key(|g| g[0]);
-    let least = ((hi[0] - lo[0]) * (hi[1] - lo[1]) * 0.01).max(1.0);
+    let least = ((hi[0] - lo[0]) * (hi[1] - lo[1]) * 0.001).max(1.0);
+    let size = |g: &[usize]| g.iter().map(|&i| normal(&tris[i]).1).sum::<f64>();
     let mut out: Vec<Area> = Vec::new();
-    let add = |spot: Spot, depth: f64, mut tris: Vec<usize>, out: &mut Vec<Area>| match out.iter_mut().find(|a| a.spot == spot && (a.depth - depth).abs() < 0.01) {
-        Some(a) => {
-            a.n += 1;
-            a.tris.append(&mut tris);
+    let add = |spot: Spot, depth: f64, mut g: Vec<usize>, out: &mut Vec<Area>| {
+        let s = size(&g);
+        match out.iter_mut().find(|a| a.spot == spot && (a.depth - depth).abs() < 0.01) {
+            Some(a) => {
+                a.n += 1;
+                a.size += s;
+                a.tris.append(&mut g);
+            }
+            None => out.push(Area { spot, depth, n: 1, tris: g, size: s }),
         }
-        None => out.push(Area { spot, depth, n: 1, tris }),
     };
+    // the corners of the walls, for fitting circles to
+    let wall_pts: Vec<[f64; 3]> = tris.iter().filter(|t| normal(t).0[2].abs() < 0.05 && normal(t).1 > 0.0).flatten().copied().collect();
+    let centre = |cells: &[usize]| {
+        let n = cells.len() as f64;
+        let (sx, sy) = cells.iter().fold((0.0, 0.0), |(x, y), &k| (x + lo[0] + ((k % w) as f64 - 0.5) * cell, y + lo[1] + ((k / w) as f64 - 0.5) * cell));
+        ([sx / n, sy / n], (n / std::f64::consts::PI).sqrt() * cell)
+    };
+    // a round hole about `c`, roughly `r0` across, when the wall corners near that radius lie on a circle all round
+    let fit = |c: [f64; 2], r0: f64| -> Option<crate::cam::Hole> {
+        let band = 0.3 * r0 + 1.5 * cell;
+        let near: Vec<&[f64; 3]> = wall_pts.iter().filter(|p| ((p[0] - c[0]).hypot(p[1] - c[1]) - r0).abs() < band).collect();
+        if near.len() < 8 {
+            return None;
+        }
+        // least squares: x² + y² + Dx + Ey + F = 0, about c to keep the numbers small
+        let (mut m, mut v) = ([[0.0f64; 3]; 3], [0.0f64; 3]);
+        for p in &near {
+            let (x, y) = (p[0] - c[0], p[1] - c[1]);
+            let row = [x, y, 1.0];
+            for i in 0..3 {
+                for j in 0..3 {
+                    m[i][j] += row[i] * row[j];
+                }
+                v[i] -= row[i] * (x * x + y * y);
+            }
+        }
+        let det = |m: &[[f64; 3]; 3]| m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1]) - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0]) + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0]);
+        let d = det(&m);
+        if d.abs() < 1e-12 {
+            return None;
+        }
+        let solve = |k: usize| {
+            let mut a = m;
+            for i in 0..3 {
+                a[i][k] = v[i];
+            }
+            det(&a) / d
+        };
+        let (dd, ee, ff) = (solve(0), solve(1), solve(2));
+        let (cx, cy) = (-dd / 2.0, -ee / 2.0);
+        let r = (cx * cx + cy * cy - ff).sqrt();
+        if !r.is_finite() || r < 0.25 || near.iter().any(|p| ((p[0] - c[0] - cx).hypot(p[1] - c[1] - cy) - r).abs() > (0.02 * r).max(0.02)) {
+            return None;
+        }
+        // all the way round: no gap wider than a sixth of a turn between corners
+        let mut ang: Vec<f64> = near.iter().map(|p| (p[1] - c[1] - cy).atan2(p[0] - c[0] - cx)).collect();
+        ang.sort_by(f64::total_cmp);
+        let gap = ang.windows(2).map(|w| w[1] - w[0]).fold(ang[0] + std::f64::consts::TAU - ang[ang.len() - 1], f64::max);
+        if gap > std::f64::consts::TAU / 6.0 {
+            return None;
+        }
+        let (bottom, top) = near.iter().fold((f64::MAX, f64::MIN), |(a, b), p| (a.min(p[2]), b.max(p[2])));
+        Some(crate::cam::Hole { at: [c[0] + cx, c[1] + cy], d: 2.0 * r, top, bottom })
+    };
+    let mut holes = Vec::new();
+    // through holes: the open patches the outside doesn't reach
+    let mut done = vec![false; w * h];
+    for k in 0..w * h {
+        if done[k] || outside[k] || height[k] != f64::NEG_INFINITY {
+            continue;
+        }
+        let patch = grow(vec![k], &|n| !outside[n] && height[n] == f64::NEG_INFINITY);
+        let cells: Vec<usize> = (0..w * h).filter(|&n| patch[n]).collect();
+        for &n in &cells {
+            done[n] = true;
+        }
+        let (c, r0) = centre(&cells);
+        holes.extend(fit(c, r0));
+    }
     for g in groups {
         let z = tris[g[0]][0][2];
         if z >= hi[2] - 0.01 {
@@ -286,14 +368,20 @@ pub(crate) fn areas(tris: &[crate::cam::Tri]) -> Vec<Area> {
             cover(&tris[i], &mut |k, _| mine.push(k));
         }
         // flowing out at this floor's level without climbing: reaching the outside makes it a step
-        let reach = grow(mine, &|n| height[n] <= z + 0.01);
+        mine.sort_unstable();
+        mine.dedup();
+        let reach = grow(mine.clone(), &|n| height[n] <= z + 0.01);
         let spot = if reach.iter().zip(&outside).any(|(r, o)| *r && *o) { Spot::Step } else { Spot::Pocket };
+        // a round pocket the size of its floor is a blind hole
+        if spot == Spot::Pocket {
+            let (c, r0) = centre(&mine);
+            if let Some(hole) = fit(c, r0).filter(|h| (h.bottom - z).abs() < 0.05) {
+                holes.push(hole);
+                continue;
+            }
+        }
         add(spot, ((hi[2] - z) * 100.0).round() / 100.0, g, &mut out);
     }
-    // the biggest floors only: a busy part has many small ones nobody asks for by name
-    let size = |a: &Area| a.tris.iter().map(|&i| normal(&tris[i]).1).sum::<f64>();
-    out.sort_by(|a, b| (a.spot != Spot::Top).cmp(&(b.spot != Spot::Top)).then(size(b).total_cmp(&size(a))));
-    out.truncate(9);
     let walls: Vec<usize> = (0..tris.len())
         .filter(|&i| {
             let (n, a) = normal(&tris[i]);
@@ -307,10 +395,11 @@ pub(crate) fn areas(tris: &[crate::cam::Tri]) -> Vec<Area> {
         })
         .collect();
     if !walls.is_empty() {
-        out.push(Area { spot: Spot::Outside, depth: 0.0, n: 1, tris: walls });
+        let s = size(&walls);
+        out.push(Area { spot: Spot::Outside, depth: 0.0, n: 1, tris: walls, size: s });
     }
     out.sort_by(|a, b| (a.spot as u8, a.depth).partial_cmp(&(b.spot as u8, b.depth)).unwrap_or(std::cmp::Ordering::Equal));
-    out
+    (out, holes)
 }
 
 /// The part's features with how many there are of each: holes by diameter, smallest first,
@@ -596,7 +685,8 @@ impl App {
                     (None, true) => "Nothing chosen".into(),
                 };
                 let heights = format!("Safe height {:.1} mm, resolution {:.2} mm", self.stock.safe_z, self.stock.res);
-                for (i, (label, value)) in SETUP_ROWS.iter().zip([sides, stock, held, heights]).enumerate() {
+                let pace = self.pace_text();
+                for (i, (label, value)) in SETUP_ROWS.iter().zip([sides, stock, held, heights, pace]).enumerate() {
                     if row(ui, &value, label, self.setup_row == i, true).clicked() {
                         self.setup_row = i;
                     }
@@ -687,6 +777,19 @@ impl App {
     /// The Paths list: the toolpaths' runs in the order they cut, under their setup and tool,
     /// each with its time and how much of it playback has done. A click picks one and moves
     /// playback to its start; another click on it lets go.
+    /// The job's pace in a line: its name, and what it changes.
+    pub(crate) fn pace_text(&self) -> String {
+        let name = match self.pace {
+            crate::Pace::Careful => "Careful",
+            crate::Pace::Normal => return "Normal: the library's data".into(),
+            crate::Pace::Quick => "Quick",
+        };
+        match self.settings.pace_by(self.pace) {
+            Some([f, d]) => format!("{name}: feeds {f:.0}%, layers {d:.0}%"),
+            None => format!("{name}: no percentages set, so as Normal"),
+        }
+    }
+
     /// When the part has inside corners tighter than every tool cutting its walls: a smaller end
     /// mill from the library that could finish them, and the corner radius the paths leave.
     fn corner_choice(&self) -> Option<(f64, f64, Option<Tool>)> {
@@ -841,7 +944,7 @@ impl App {
         ui.label(if m.dxf.is_some() {
             "A flat outline: it has no depth of its own."
         } else if mesh {
-            "A mesh: it stores no units, and has no exact faces to find round holes by."
+            "A mesh: it stores no units, so its round holes and features are found from its triangles."
         } else {
             "Real faces and exact sizes, so there is nothing to answer."
         });
@@ -877,11 +980,26 @@ impl App {
             let n: usize = found.iter().map(|f| f.1).sum();
             fact(ui, "Features found", &if n == 0 { "None".to_string() } else { n.to_string() });
             let mut click = None;
+            // a busy part: its biggest few areas, the rest behind a button
+            const FEW: usize = 8;
+            let all_id = ui.scope_id().with("all features");
+            let all = ui.ctx().data(|d| d.get_temp::<bool>(all_id)).unwrap_or(false);
+            let mut sizes: Vec<f64> = m.areas.iter().map(|a| a.size).collect();
+            sizes.sort_by(|a, b| b.total_cmp(a));
+            let cut = sizes.get(FEW).copied().unwrap_or(-1.0);
+            let shown = |f: &Feature| all || !matches!(f, Feature::Area(i) if m.areas[*i].size <= cut);
+            let hidden = found.iter().filter(|(f, _)| !shown(f)).count();
             ui.horizontal_wrapped(|ui| {
                 for (i, (f, n)) in found.iter().enumerate() {
-                    if choice(ui, self.feature_pick == Some(i), &feature_name(f, *n, &m.areas)) {
+                    if (shown(f) || self.feature_pick == Some(i)) && choice(ui, self.feature_pick == Some(i), &feature_name(f, *n, &m.areas)) {
                         click = Some(i);
                     }
+                }
+                if hidden > 0 && choice(ui, false, &format!("{hidden} more")) {
+                    ui.ctx().data_mut(|d| d.insert_temp(all_id, true));
+                }
+                if all && sizes.len() > FEW && choice(ui, false, "Fewer") {
+                    ui.ctx().data_mut(|d| d.insert_temp(all_id, false));
                 }
             });
             if let Some(i) = click {
@@ -981,5 +1099,66 @@ mod tests {
         let outer = &found[3].tris;
         assert!(outer.iter().all(|&i| part[i].iter().all(|p| p[0] < 1e-9 || p[0] > 80.0 - 1e-9 || p[1] < 1e-9 || p[1] > 60.0 - 1e-9)));
         assert_eq!(feature_tris(&part, &Setup::default(), &Feature::Area(1), &found).len(), found[1].tris.len());
+        assert!(look(&part).1.is_empty(), "no round holes in a square pocket");
+    }
+
+    /// A plate with a round wall of `n` sides at `at`, radius `r`, `depth` deep from the top (10:
+    /// through), its floor flat.
+    fn plate_with_hole(at: [f64; 2], r: f64, depth: f64, n: usize) -> Vec<crate::cam::Tri> {
+        let (lo, hi) = ([0.0, 0.0], [60.0, 40.0]);
+        let ring: Vec<[f64; 2]> = (0..n).map(|k| { let a = k as f64 * std::f64::consts::TAU / n as f64; [at[0] + r * a.cos(), at[1] + r * a.sin()] }).collect();
+        let bottom = 10.0 - depth;
+        let mut out = Vec::new();
+        // the top: fans from each plate corner to the ring's quarter it faces, then the gaps between
+        let corners = [[hi[0], hi[1]], [lo[0], hi[1]], [lo[0], lo[1]], [hi[0], lo[1]]];
+        for k in 0..n {
+            let (a, b) = (ring[k], ring[(k + 1) % n]);
+            let mid = ((k as f64 + 0.5) / n as f64 * 4.0) as usize % 4;
+            out.push([[a[0], a[1], 10.0], [corners[mid][0], corners[mid][1], 10.0], [b[0], b[1], 10.0]]);
+        }
+        for q in 0..4 {
+            let k = q * n / 4;
+            out.push([[ring[k][0], ring[k][1], 10.0], [corners[(q + 3) % 4][0], corners[(q + 3) % 4][1], 10.0], [corners[q][0], corners[q][1], 10.0]]);
+        }
+        // the bottom: the top turned over when the hole goes through
+        let top = out.len();
+        if depth >= 10.0 {
+            for i in 0..top {
+                let t: crate::cam::Tri = out[i];
+                out.push([[t[0][0], t[0][1], 0.0], [t[2][0], t[2][1], 0.0], [t[1][0], t[1][1], 0.0]]);
+            }
+        }
+        for k in 0..n {
+            let (a, b) = (ring[k], ring[(k + 1) % n]);
+            // the hole's wall, facing in
+            out.push([[a[0], a[1], 10.0], [b[0], b[1], 10.0], [b[0], b[1], bottom]]);
+            out.push([[a[0], a[1], 10.0], [b[0], b[1], bottom], [a[0], a[1], bottom]]);
+            if depth < 10.0 {
+                out.push([[at[0], at[1], bottom], [a[0], a[1], bottom], [b[0], b[1], bottom]]);
+            }
+        }
+        // the outside and the bottom
+        let b = |x: f64, y: f64, z: f64| [x, y, z];
+        for (p, q) in [([hi[0], lo[1]], [hi[0], hi[1]]), ([hi[0], hi[1]], [lo[0], hi[1]]), ([lo[0], hi[1]], [lo[0], lo[1]]), ([lo[0], lo[1]], [hi[0], lo[1]])] {
+            out.push([b(p[0], p[1], 0.0), b(q[0], q[1], 0.0), b(q[0], q[1], 10.0)]);
+            out.push([b(p[0], p[1], 0.0), b(q[0], q[1], 10.0), b(p[0], p[1], 10.0)]);
+        }
+        if depth < 10.0 {
+            out.push([b(lo[0], lo[1], 0.0), b(hi[0], hi[1], 0.0), b(hi[0], lo[1], 0.0)]);
+            out.push([b(lo[0], lo[1], 0.0), b(lo[0], hi[1], 0.0), b(hi[0], hi[1], 0.0)]);
+        }
+        out
+    }
+
+    #[test]
+    fn finds_round_holes_in_a_mesh() {
+        for (depth, n) in [(10.0, 48), (4.0, 32)] {
+            let (_, holes) = look(&plate_with_hole([30.0, 20.0], 4.0, depth, n));
+            assert_eq!(holes.len(), 1, "depth {depth}");
+            let h = &holes[0];
+            assert!((h.at[0] - 30.0).abs() < 0.01 && (h.at[1] - 20.0).abs() < 0.01, "{h:?}");
+            // the facets' corners are on the circle
+            assert!((h.d - 8.0).abs() < 0.01 && (h.top - 10.0).abs() < 1e-9 && (h.bottom - (10.0 - depth)).abs() < 1e-9, "{h:?}");
+        }
     }
 }

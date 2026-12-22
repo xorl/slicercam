@@ -91,6 +91,7 @@ job_state! {
     path_error: Option<String> = None,
     feature_pick: Option<usize> = None,
     corner_ok: Option<f64> = None,
+    pace: crate::Pace = crate::Pace::Normal,
     sim: Option<sim::Sim> = None,
     export: sim::ExportState = sim::ExportState::default(),
     undo: Vec<Snap> = Vec::new(),

@@ -95,6 +95,8 @@ pub struct Model {
     /// Its rounded inside corners as the file has them, and after the changes.
     pub base_corners: Vec<cam::Hole>,
     pub corners: Vec<cam::Hole>,
+    /// Only triangles (STL, OBJ, 3MF, glTF): its holes are found from them.
+    pub mesh: bool,
 }
 
 /// A change made to the part, about its own centre.
@@ -307,7 +309,7 @@ impl Model {
             let (loops, units_stated) = io::load_dxf(&String::from_utf8_lossy(&text)).map_err(fail)?;
             let dxf = Dxf { loops, depth: 3.0, pockets: false, units_stated };
             let raw = io::extrude(&dxf.loops, dxf.depth, dxf.pockets, 0.1);
-            return Ok(Model { name, base: (raw.clone(), Vec::new(), Vec::new()), raw, dxf: Some(dxf), setup: None, holes: Vec::new(), cones: Vec::new(), xforms: Vec::new(), areas: Vec::new(), base_corners: Vec::new(), corners: Vec::new() });
+            return Ok(Model { name, base: (raw.clone(), Vec::new(), Vec::new()), raw, dxf: Some(dxf), setup: None, holes: Vec::new(), cones: Vec::new(), xforms: Vec::new(), areas: Vec::new(), base_corners: Vec::new(), corners: Vec::new(), mesh: false });
         }
         let bodies = io::load_bodies(path).map_err(fail)?;
         let (part, setup) = match classify(bodies.clone()) {
@@ -318,7 +320,11 @@ impl Model {
         let holes: Vec<cam::Hole> = part.iter().flat_map(|b| b.holes.iter().cloned()).collect();
         let cones: Vec<cam::Cone> = part.iter().flat_map(|b| b.cones.iter().cloned()).collect();
         let corners: Vec<cam::Hole> = part.iter().flat_map(|b| b.corners.iter().cloned()).collect();
-        Ok(Model { name, base: (raw.clone(), holes.clone(), cones.clone()), areas: steps::areas(&raw), raw, dxf: None, setup, holes, cones, xforms: Vec::new(), base_corners: corners.clone(), corners })
+        let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+        let mesh = matches!(ext.as_str(), "stl" | "obj" | "3mf" | "gltf" | "glb");
+        let mut m = Model { name, base: (raw.clone(), holes.clone(), cones.clone()), areas: Vec::new(), raw, dxf: None, setup, holes, cones, xforms: Vec::new(), base_corners: corners.clone(), corners, mesh };
+        m.reapply();
+        Ok(m)
     }
 
     /// Rebuilds the part from the file's with every change in `xforms`; whether some holes or
@@ -337,7 +343,13 @@ impl Model {
             tris = xf_tris(x, c, size, tris);
         }
         (self.raw, self.holes, self.cones, self.corners) = (tris, holes, cones, corners);
-        self.areas = if self.dxf.is_some() { Vec::new() } else { steps::areas(&self.raw) };
+        if self.dxf.is_some() {
+            self.areas = Vec::new();
+        } else if self.mesh {
+            (self.areas, self.holes) = steps::look(&self.raw);
+        } else {
+            self.areas = steps::areas(&self.raw);
+        }
         lost
     }
 
@@ -535,6 +547,11 @@ struct Project {
     /// Side setups, cut before the top: openings running sideways through the part.
     #[serde(default)]
     setups: Vec<setups::Stage>,
+    #[serde(default)]
+    pace: Pace,
+    /// The pace's feed and step-down percentages when saved: toolpaths kept from then match them.
+    #[serde(default)]
+    pace_by: Option<[f64; 2]>,
 }
 
 /// A job being opened on a thread of its own.
@@ -602,8 +619,8 @@ fn read_job(p: Project, kit: &Machine, step: &std::sync::Mutex<(u32, String)>) -
 /// None when the steps do not settle (then nothing is calculated either).
 fn job_key(p: &Project, kit: &Machine) -> Option<String> {
     let ops: Vec<Op> = p.ops.iter().filter(|o| o.enabled).cloned().collect();
-    let passes = tools::resolve(kit, &p.material, &ops).ok()?;
-    let sides: Vec<Option<Vec<Pass>>> = p.setups.iter().map(|st| tools::resolve(kit, &p.material, &st.ops.iter().filter(|o| o.enabled).cloned().collect::<Vec<_>>()).ok()).collect();
+    let passes = tools::paced(tools::resolve(kit, &p.material, &ops).ok()?, p.pace_by);
+    let sides: Vec<Option<Vec<Pass>>> = p.setups.iter().map(|st| tools::resolve(kit, &p.material, &st.ops.iter().filter(|o| o.enabled).cloned().collect::<Vec<_>>()).ok().map(|s| tools::paced(s, p.pace_by))).collect();
     let stamp = |path: &Path| {
         std::fs::metadata(path).ok().map(|m| (m.len(), m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_nanos())))
     };
@@ -901,6 +918,11 @@ struct Snap {
     two_sided: bool,
     setups: Vec<setups::Stage>,
     dxf: Option<(f64, bool)>,
+    #[serde(default)]
+    pace: Pace,
+    /// What the pace stands for in Settings, so changing a percentage there also marks paths out of date.
+    #[serde(default)]
+    pace_by: Option<[f64; 2]>,
 }
 
 /// App-wide choices, kept beside the machine files.
@@ -927,6 +949,35 @@ pub(crate) struct Settings {
     /// What Make paths does once it has chosen the cutting steps.
     #[serde(default)]
     pub after_make: AfterMake,
+    /// Careful and Quick pace: feeds and step-downs as percentages of the library's, each
+    /// empty until the user sets it.
+    #[serde(default)]
+    pub careful: [Option<f64>; 2],
+    #[serde(default)]
+    pub quick: [Option<f64>; 2],
+}
+
+/// How hard a job cuts: Normal is the library's own data; Careful and Quick scale it by the
+/// percentages in Settings.
+#[derive(Clone, Copy, Default, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
+pub enum Pace {
+    Careful,
+    #[default]
+    Normal,
+    Quick,
+}
+
+impl Settings {
+    /// Feed and step-down percentages for `pace`, none when it changes nothing.
+    pub fn pace_by(&self, pace: Pace) -> Option<[f64; 2]> {
+        let [f, d] = match pace {
+            Pace::Normal => return None,
+            Pace::Careful => self.careful,
+            Pace::Quick => self.quick,
+        };
+        let by = [f.unwrap_or(100.0), d.unwrap_or(100.0)];
+        (by != [100.0, 100.0]).then_some(by)
+    }
 }
 
 /// Where Make paths goes once it has chosen the cutting steps.
@@ -1106,6 +1157,7 @@ pub(crate) struct App {
     feature_pick: Option<usize>,
     /// The inside corner radius the user chose to leave rounder than the tool cuts.
     corner_ok: Option<f64>,
+    pace: Pace,
     /// The Setup step's row open in its card.
     setup_row: usize,
     /// Make paths has chosen the steps and asks whether to stop at Setup.
@@ -1249,6 +1301,7 @@ impl Default for App {
             path_error: None,
             feature_pick: None,
             corner_ok: None,
+            pace: Pace::Normal,
             setup_row: 0,
             ask_next: false,
             cmd: commands::CommandBar::default(),
@@ -1624,6 +1677,8 @@ impl App {
             two_sided: self.two_sided,
             setups: self.setups.clone(),
             dxf: self.model.as_ref().and_then(|m| m.dxf.as_ref()).map(|d| (d.depth, d.pockets)),
+            pace: self.pace,
+            pace_by: self.settings.pace_by(self.pace),
         }
     }
 
@@ -1644,7 +1699,7 @@ impl App {
             }
             h.seat = seat;
         }
-        (self.material, self.tabs, self.tab_opts, self.two_sided, self.setups) = (s.material, s.tabs, s.tab_opts, s.two_sided, s.setups);
+        (self.material, self.tabs, self.tab_opts, self.two_sided, self.setups, self.pace) = (s.material, s.tabs, s.tab_opts, s.two_sided, s.setups, s.pace);
         self.editing = self.editing.filter(|&i| i < self.ops.len());
         self.dirty = true;
     }
@@ -1705,6 +1760,8 @@ impl App {
             two_sided: self.two_sided,
             xforms: self.model.as_ref().map_or(Vec::new(), |m| m.xforms.clone()),
             setups: self.setups.clone(),
+            pace: self.pace,
+            pace_by: self.settings.pace_by(self.pace),
         }
     }
 
@@ -1852,7 +1909,7 @@ impl App {
             Some(i) => self.current = i,
             None => self.note = Some(format!("the job was set up for machine {}, which is not here: using {}", p.machine, self.machine().name)),
         }
-        (self.material, self.ops, self.tabs, self.tab_opts, self.two_sided, self.setups) = (p.material, p.ops, p.tabs, p.tab_opts, p.two_sided, p.setups);
+        (self.material, self.ops, self.tabs, self.tab_opts, self.two_sided, self.setups, self.pace) = (p.material, p.ops, p.tabs, p.tab_opts, p.two_sided, p.setups, p.pace);
         (self.sliced, self.dirty, self.fit, self.previewing, self.editing, self.stale) = (None, true, true, false, None, false);
         self.step = if self.ops.is_empty() { Step::Import } else { Step::Setup };
         (self.undo, self.redo, self.last) = (Vec::new(), Vec::new(), None);
@@ -1947,13 +2004,12 @@ impl App {
 
     /// The side setups with steps switched on, ready to plan, or what stops one.
     fn side_plans(&self, part: &[Tri], base: &cam::Setup) -> Result<Vec<setups::SidePlan>, String> {
-        let kit = self.kit();
         self.setups
             .iter()
             .filter(|st| st.ops.iter().any(|o| o.enabled))
             .map(|st| {
                 let ops: Vec<Op> = st.ops.iter().filter(|o| o.enabled).cloned().collect();
-                let passes = tools::resolve(&kit, &self.material, &ops).map_err(|e| format!("{}: {e}", st.face.title()))?;
+                let passes = self.passes(&ops).map_err(|e| format!("{}: {e}", st.face.title()))?;
                 let dims = setups::Frame::of(st.face, self.stock.size).dims;
                 Ok(setups::prepare(st, part, base, self.avoid_for(dims), passes))
             })
@@ -1974,6 +2030,11 @@ impl App {
         notes
     }
 
+    /// `ops` as passes with this machine's tools for the job's material, at the job's pace.
+    fn passes(&self, ops: &[Op]) -> Result<Vec<Pass>, String> {
+        tools::resolve(&self.kit(), &self.material, ops).map(|p| tools::paced(p, self.settings.pace_by(self.pace)))
+    }
+
     /// The operations that are switched on.
     fn active_ops(&self) -> Vec<Op> {
         self.ops.iter().filter(|o| o.enabled).cloned().collect()
@@ -1985,7 +2046,7 @@ impl App {
         if ops.is_empty() {
             return self.error = Some("No cutting steps are switched on: add one, or turn one on with its eye.".into());
         }
-        let passes = match tools::resolve(&self.kit(), &self.material, &ops) {
+        let passes = match self.passes(&ops) {
             Ok(p) => p,
             Err(e) => return self.error = Some(e),
         };
@@ -2406,8 +2467,10 @@ mod tests {
         let row = Cutting { material: "oak".into(), op: Some(OpKind::Rough), feed: 1500.0, plunge: Some(300.0), rpm: 18000.0, step_down: Some(2.0), stepover: Some(2.5), ..Default::default() };
         let mut kit = Machine::new("router");
         kit.tools = vec![Tool { name: "6mm".into(), kind: cam::ToolKind::Flat, diameter: 6.0, center_cutting: Some(true), cutting: vec![row], ..Default::default() }];
-        let job = || Project { model: Some(part.clone()), dxf: None, stock: serde_json::from_str(r#"{"size":[50.0,50.0,10.0],"part_at":[5.0,5.0,0.0],"jaws":[],"grip":5.0,"jaw_thickness":15.0,"jaw_overhang":20.0,"safe_z":5.0,"res":0.2}"#).unwrap(), vise: None, vise_roles: Vec::new(), machine: "router".into(), material: "oak".into(), ops: vec![Op::new(OpKind::Rough, "6mm")], tabs: false, tab_opts: cam::TabOpts::default(), two_sided: false, xforms: Vec::new(), setups: Vec::new() };
+        let job = || Project { model: Some(part.clone()), dxf: None, stock: serde_json::from_str(r#"{"size":[50.0,50.0,10.0],"part_at":[5.0,5.0,0.0],"jaws":[],"grip":5.0,"jaw_thickness":15.0,"jaw_overhang":20.0,"safe_z":5.0,"res":0.2}"#).unwrap(), vise: None, vise_roles: Vec::new(), machine: "router".into(), material: "oak".into(), ops: vec![Op::new(OpKind::Rough, "6mm")], tabs: false, tab_opts: cam::TabOpts::default(), two_sided: false, xforms: Vec::new(), setups: Vec::new(), pace: Pace::Normal, pace_by: None };
         let key = job_key(&job(), &kit).expect("no key");
+        let quick = Project { pace: Pace::Quick, pace_by: Some([120.0, 100.0]), ..job() };
+        assert_ne!(job_key(&quick, &kit).as_ref(), Some(&key), "another pace kept the key");
         assert_eq!(job_key(&job(), &kit).as_ref(), Some(&key), "the same job, another key");
         let mut deeper = job();
         deeper.ops[0].step_down = Some(1.0);
@@ -2533,7 +2596,7 @@ mod tests {
         assert_eq!(p, part);
         assert_eq!(s.stock, ([10.0, 10.0, 20.0], [60.0, 40.0, 30.0]));
         assert_eq!(bbox(&s.holder.work([50.0, 30.0, 10.0])), ([-10.0, 0.0, -15.0], [1.0, 30.0, -7.0]));
-        let m = Model { name: "t".into(), base: (p.clone(), Vec::new(), Vec::new()), raw: p, dxf: None, setup: Some(s), holes: Vec::new(), cones: Vec::new(), xforms: Vec::new(), areas: Vec::new(), base_corners: Vec::new(), corners: Vec::new() };
+        let m = Model { name: "t".into(), base: (p.clone(), Vec::new(), Vec::new()), raw: p, dxf: None, setup: Some(s), holes: Vec::new(), cones: Vec::new(), xforms: Vec::new(), areas: Vec::new(), base_corners: Vec::new(), corners: Vec::new(), mesh: false };
         assert_eq!(m.stock_from_file(), Some(([50.0, 30.0, 10.0], [5.0, 5.0, 2.0])));
         assert!(classify(vec![body("part", part)]).is_none());
     }
@@ -2544,7 +2607,7 @@ mod tests {
     fn transforms_carry_holes() {
         let tris = cam::box_tris([0.0, 0.0, 0.0], [40.0, 20.0, 10.0]);
         let hole = cam::Hole { at: [10.0, 10.0], d: 5.0, top: 10.0, bottom: 0.0 };
-        let mut m = Model { name: "t".into(), base: (tris.clone(), vec![hole], Vec::new()), raw: tris.clone(), dxf: None, setup: None, holes: Vec::new(), cones: Vec::new(), xforms: Vec::new(), areas: Vec::new(), base_corners: Vec::new(), corners: Vec::new() };
+        let mut m = Model { name: "t".into(), base: (tris.clone(), vec![hole], Vec::new()), raw: tris.clone(), dxf: None, setup: None, holes: Vec::new(), cones: Vec::new(), xforms: Vec::new(), areas: Vec::new(), base_corners: Vec::new(), corners: Vec::new(), mesh: false };
         let close = |a: [f64; 2], b: [f64; 2]| (a[0] - b[0]).abs() < 1e-9 && (a[1] - b[1]).abs() < 1e-9;
         // a quarter turn about Z: 40 × 20 becomes 20 × 40, the hole goes round the centre (20, 10)
         m.xforms = vec![Xf::Rotate { axis: 2, deg: 90.0 }];
