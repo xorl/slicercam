@@ -729,13 +729,19 @@ impl Holder {
         if nearest_low { it.reduce(f64::min) } else { it.reduce(f64::max) }
     }
 
-    /// How far the moving parts slide from where the file draws them to close on the stock.
+    /// How far the moving parts slide from where the file draws them to close on the stock. They
+    /// stop at the fixed jaw's face, on whichever side of it they are: stock seated into or past
+    /// the fixed jaw never pulls the moving jaw through it.
     pub fn clamp_shift(&self, size: [f64; 3]) -> [f64; 3] {
         let mut shift = [0.0; 3];
         if let Some((k, s)) = self.clamp_dir(size)
             && let Some(face) = self.face(JawRole::Moving, k, s > 0.0)
         {
-            shift[k] = if s > 0.0 { self.seat[k] + size[k] - face } else { self.seat[k] - face };
+            let mut to = if s > 0.0 { self.seat[k] + size[k] } else { self.seat[k] };
+            if let Some(fixed) = self.face(JawRole::Fixed, k, s < 0.0) {
+                to = if s > 0.0 { to.max(fixed) } else { to.min(fixed) };
+            }
+            shift[k] = to - face;
         }
         shift
     }
@@ -2677,6 +2683,27 @@ mod tests {
         assert_eq!(h.clamp_shift(size), [-70.0, 0.0, 0.0]);
         let (lo, hi) = bbox(&h.placed(size)[h.bodies[3].1.clone()]);
         assert_eq!((lo[0], hi[0]), (100.0, 150.0));
+        // stock seated into the fixed jaw still closes on its far side; seated past it, the moving
+        // jaw stops at the fixed jaw's face at x 20 instead of passing through
+        h.seat[0] = 0.0;
+        assert_eq!(h.clamp_shift(size), [-90.0, 0.0, 0.0]);
+        h.seat[0] = -100.0;
+        assert_eq!(h.clamp_shift(size), [-130.0, 0.0, 0.0]);
+        // and from the other side, the moving jaw drawn left of the fixed one
+        let mut m = h.clone();
+        for t in &mut m.tris {
+            for p in t.iter_mut() {
+                p[0] = 200.0 - p[0];
+            }
+        }
+        // fixed jaw face at x 180, moving jaw face at x 50: stock against the fixed jaw, x 120..180
+        m.seat[0] = 120.0;
+        assert_eq!(m.clamp_dir(size), Some((0, -1.0)));
+        assert_eq!(m.clamp_shift(size), [70.0, 0.0, 0.0]);
+        // stock past the fixed jaw: the moving jaw stops at x 180
+        m.seat[0] = 200.0;
+        assert_eq!(m.clamp_shift(size), [130.0, 0.0, 0.0]);
+        h.seat[0] = 20.0;
         // the moving jaw is not a ledge to drop onto
         h.seat[2] = 99.0;
         h.drop(size);
