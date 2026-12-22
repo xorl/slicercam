@@ -1332,7 +1332,9 @@ mod tests {
     fn finds_rounded_inside_corners() {
         let walls = rounded_pocket_walls(30.0, 20.0, 3.0, 6);
         let mut c = inside_corners(&walls, &[]);
-        c.sort_by(|a, b| (a.at[0], a.at[1]).partial_cmp(&(b.at[0], b.at[1])).unwrap());
+        // by position to the micron: corners at the same X differ in its last digits
+        let key = |h: &crate::cam::Hole| ((h.at[0] * 1e6).round(), (h.at[1] * 1e6).round());
+        c.sort_by(|a, b| key(a).partial_cmp(&key(b)).unwrap());
         assert_eq!(c.len(), 4, "{c:?}");
         for (h, at) in c.iter().zip([[3.0, 3.0], [3.0, 17.0], [27.0, 3.0], [27.0, 17.0]]) {
             assert!((h.d - 6.0).abs() < 1e-6 && (h.at[0] - at[0]).abs() < 1e-6 && (h.at[1] - at[1]).abs() < 1e-6 && h.bottom == 5.0 && h.top == 10.0, "{h:?}");
