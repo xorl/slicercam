@@ -3,7 +3,7 @@
 
 use crate::library;
 use crate::theme::{self, Icon};
-use crate::{App, Holder, JawRole, LogMode, Rail, Side, Tab, Xf, bbox, io, num, vises_file};
+use crate::{App, Holder, JawRole, LogMode, Rail, Side, Step, Tab, Xf, bbox, io, num, vises_file};
 use egui::{Color32, Pos2, Rect, Stroke, Vec2, pos2, vec2};
 use solidcraft_viewport::StandardView;
 
@@ -398,12 +398,16 @@ impl App {
             ui.ctx().request_repaint();
         }
         let ray = self.view.ui(ui);
+        // the jaws and the vise take clicks only while the Held in card is open: elsewhere a click
+        // on the vise would move the stock
+        let held_card = !self.previewing && self.step == Step::Setup && self.setup_row == 2;
         if let Some(ray) = ray {
-            if self.placing_jaws
+            if held_card
+                && self.placing_jaws
                 && let Some(side) = self.stock.side_hit(ray)
             {
                 self.toggle_jaw(side);
-            } else if !self.previewing
+            } else if held_card
                 && let Some(role) = self.assigning
                 && let Some(h) = &mut self.holder
                 && let Some((_, _, _, b)) = h.pick(self.stock.size, ray)
@@ -413,7 +417,7 @@ impl App {
                     *r = if *r == role { JawRole::Base } else { role };
                 }
                 (self.sliced, self.dirty) = (None, true);
-            } else if !self.previewing
+            } else if held_card
                 && let Some(h) = &mut self.holder
                 && let Some((p, n, t, _)) = h.pick(self.stock.size, ray)
                 // a click on the stock or part, in front of the vise, is not meant for the vise
@@ -831,31 +835,30 @@ impl App {
                 self.assigning = assigning;
                 let mut hl = None;
                 egui::ScrollArea::vertical().id_salt("vise parts").max_height(180.0).show(ui, |ui| {
-                    egui::Grid::new("vise parts grid").num_columns(2).striped(true).show(ui, |ui| {
-                        for (b, (name, _)) in h.bodies.iter().enumerate() {
-                            let row = ui.label(name);
-                            let pick = ui.horizontal(|ui| {
-                                let mut r = ui.selectable_value(&mut h.roles[b], JawRole::Base, "Base");
-                                r |= ui.selectable_value(&mut h.roles[b], JawRole::Fixed, "Fixed jaw");
-                                r |= ui.selectable_value(&mut h.roles[b], JawRole::Moving, "Moving");
-                                if r.clicked() {
-                                    changed = true;
-                                }
-                                r
-                            });
-                            if row.hovered() || pick.response.hovered() || pick.inner.hovered() {
-                                hl = Some(b);
+                    // the name over its three roles: side by side they run wider than the card
+                    for (b, (name, _)) in h.bodies.iter().enumerate() {
+                        let row = ui.label(name);
+                        let pick = ui.horizontal_wrapped(|ui| {
+                            let mut r = ui.selectable_value(&mut h.roles[b], JawRole::Base, "Base");
+                            r |= ui.selectable_value(&mut h.roles[b], JawRole::Fixed, "Fixed jaw");
+                            r |= ui.selectable_value(&mut h.roles[b], JawRole::Moving, "Moving");
+                            if r.clicked() {
+                                changed = true;
                             }
-                            ui.end_row();
+                            r
+                        });
+                        if row.hovered() || pick.response.hovered() || pick.inner.hovered() {
+                            hl = Some(b);
                         }
-                    });
+                        ui.add_space(4.0);
+                    }
                 });
                 if hl != self.vise_hl {
                     (self.vise_hl, self.dirty) = (hl, true);
                 }
                 let (fixed, moving) = (h.roles.contains(&JawRole::Fixed), h.roles.contains(&JawRole::Moving));
                 if moving {
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         if ui.add_enabled(fixed, egui::Button::new("Push stock to the fixed jaw")).clicked() && h.against_fixed(size) {
                             changed = true;
                         }

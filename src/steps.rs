@@ -22,16 +22,20 @@ fn card() -> egui::Frame {
 /// Shows `add` in a layer of its own over the view, at `at`, `w` wide and at most `h` high: the
 /// view behind takes no clicks or scrolling meant for it.
 fn float(ctx: &egui::Context, id: &str, at: Pos2, w: f32, h: f32, frame: egui::Frame, add: impl FnOnce(&mut egui::Ui)) {
-    egui::Area::new(egui::Id::unique(id)).fixed_pos(at).order(egui::Order::Middle).show(ctx, |ui| {
+    // not kept on screen by egui: a card too wide would be slid left, frame by frame, until it
+    // covered the whole view and took its clicks
+    egui::Area::new(egui::Id::unique(id)).fixed_pos(at).constrain(false).order(egui::Order::Middle).show(ctx, |ui| {
         // an area lays out in last frame's size: a child of the full size lets the contents grow
-        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_size(at, vec2(w, h))));
+        let room = Rect::from_min_size(at, vec2(w, h));
+        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(room));
         roomy(&mut child);
         frame.show(&mut child, |ui| {
             let m = frame.total_margin().sum();
             ui.set_width(w - m.x);
             egui::ScrollArea::vertical().max_height((h - m.y).max(80.0)).show(ui, add);
         });
-        ui.allocate_rect(child.min_rect(), Sense::hover());
+        // only the card's own room takes the pointer, however wide its contents ran
+        ui.allocate_rect(child.min_rect().intersect(room), Sense::hover());
     });
 }
 
