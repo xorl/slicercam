@@ -68,7 +68,7 @@ signing-identity = "-"
 background = "packaging/installer/dmg-background.png"
 window-size = { width = 660, height = 400 }
 app-position = { x = 170, y = 230 }
-app-folder-position = { x = 490, y = 230 }
+application-folder-position = { x = 490, y = 230 }
 
 [package.metadata.packager.nsis]
 installer-icon = "packaging/icons/icon.ico"
