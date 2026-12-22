@@ -2167,8 +2167,9 @@ impl App {
                 scene.meshes.push(SceneMesh::solid(mesh(&jaws), vise_c));
             }
             if let Some(h) = &self.holder {
-                // the base in green, the fixed jaw darker, moving parts amber; the part named in the
-                // list under the pointer lit up
+                // the base in the vise colour, the fixed jaw violet and moving parts amber, both in
+                // every theme so they stand out from the base and the part; the part named in the list
+                // under the pointer lit up
                 let (mut base, mut lit) = (Vec::new(), Vec::new());
                 for (b, (role, tris)) in h.work_parts(self.stock.size).into_iter().enumerate() {
                     if self.vise_hl == Some(b) {
@@ -2177,7 +2178,7 @@ impl App {
                     }
                     match role {
                         JawRole::Base => base.extend(tris),
-                        JawRole::Fixed => scene.meshes.push(SceneMesh::solid(mesh(&tris), if theme::scene_colours().is_some() { vise_c } else { Rgb(84, 104, 80) })),
+                        JawRole::Fixed => scene.meshes.push(SceneMesh::solid(mesh(&tris), Rgb(146, 112, 200))),
                         JawRole::Moving => scene.meshes.push(SceneMesh::solid(mesh(&tris), Rgb(196, 150, 72))),
                     }
                 }
