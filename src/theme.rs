@@ -55,12 +55,17 @@ const LIGHT: Palette = Palette {
     view_bottom: hex(0xdedfe2),
 };
 
-/// The themes on offer: id, name, colours. Besides SlicerCam's own two, these are the colour
+/// The themes on offer: id, name, colours. Besides SlicerCam's own three, these are the colour
 /// values of published themes (credits and licences in THIRD_PARTY_NOTICES.txt): Tokyo Night
 /// (enkia, MIT) and its Day variant (folke/tokyonight.nvim, Apache-2.0), Dracula, Nord,
 /// Gruvbox, Catppuccin and Solarized (all MIT).
 pub const THEMES: &[(&str, &str, Palette)] = &[
     ("light", "Default", LIGHT),
+    (
+        "petrol",
+        "Clear view",
+        Palette { dark: true, panel: hex(0x0d3037), field: hex(0x0a2a30), widget: hex(0x15434b), hover: hex(0x2a555b), line: hex(0x2f6169), ink: hex(0xe9f4f3), muted: hex(0xbfd6d6), accent: hex(0xffb440), accent_soft: hex(0x2a555b), on_accent: hex(0x0a2a30), ok: hex(0x6fcf97), warn: hex(0xf2994a), err: hex(0xff6b6b), view_top: hex(0x15434b), view_bottom: hex(0x15434b) },
+    ),
     (
         "dark",
         "Default dark",
@@ -155,6 +160,29 @@ pub fn ok() -> Color32 {
 pub fn or_light(light: Color32, themed: impl Fn(Palette) -> Color32) -> Color32 {
     let p = p();
     if p == LIGHT { light } else { themed(p) }
+}
+
+/// The part and the vise in a theme that colours them its own way, as Clear view does.
+pub fn scene_colours() -> Option<(Color32, Color32)> {
+    (p() == find("petrol").2).then_some((hex(0xa9d4d5), hex(0x4e8389)))
+}
+
+/// Saira for the interface, with egui's own fonts behind it for the symbols it lacks (Ø, °, arrows),
+/// and its SemiBold as the [`bold`] family for titles and main buttons.
+pub fn fonts(ctx: &egui::Context) {
+    use egui::{FontData, FontDefinitions, FontFamily};
+    let mut f = FontDefinitions::default();
+    f.font_data.insert("saira".into(), std::sync::Arc::new(FontData::from_static(include_bytes!("../assets/fonts/Saira-Regular.ttf"))));
+    f.font_data.insert("saira-semibold".into(), std::sync::Arc::new(FontData::from_static(include_bytes!("../assets/fonts/Saira-SemiBold.ttf"))));
+    let rest = f.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
+    f.families.insert(FontFamily::Proportional, [vec!["saira".to_string()], rest.clone()].concat());
+    f.families.insert(bold(), [vec!["saira-semibold".to_string()], rest].concat());
+    ctx.set_fonts(f);
+}
+
+/// The font family for titles and main buttons.
+pub fn bold() -> egui::FontFamily {
+    egui::FontFamily::Name("bold".into())
 }
 
 /// A theme by id, or the default for an unknown one.

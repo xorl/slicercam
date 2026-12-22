@@ -13,16 +13,18 @@ The files are big: grep for the function, then read only that range (`sed -n a,b
 | `src/setups.rs` | Side setups: `Frame` (stock frame to a face-up frame), `openings()` scan, `propose()`, `prepare()`, `Stage` |
 | `src/jobs.rs` | Job tabs: `job_state!` lists every per-job field; `Job`, `with_job`, `switch_to`, tabs behind polled in `tabs_behind` |
 | `src/sim.rs` | Preview sim (top/bottom heightmaps, side maps, surface-nets solid), playback bar, turn reminder, export dialog |
-| `src/tools.rs` | Machines, tools, cutting data; `resolve()` (ops to passes), `auto_ops()`, `side_ops()` |
+| `src/tools.rs` | Machines, tools, cutting data; `resolve()` (ops to passes), `auto_ops()`, `side_ops()`, `corner_tool()`; `from_gcode()` reads speeds and feeds back out of old programs |
 | `src/io.rs` | Model loading (STL; STEP etc. via SolidCraft engine), hole features, `post()` G-code with arc fitting |
-| `src/ops_ui.rs` | Right panel: cutting steps, setups list, which-way-up card |
+| `src/steps.rs` | The CAM workspace's four steps (Import, Setup, Paths, Export) over the view: step bar, each step's list and card, Make paths; `areas()` finds top faces, pockets, steps and outside walls from triangles; the tight-corner choice card |
+| `src/commands.rs` | The command bar under the view: the commands, matching, Ctrl/Cmd+K |
+| `src/ops_ui.rs` | Cutting steps list, op editor, sides and setups, which-way-up card |
 | `src/workspace.rs` | Top bar, tool rail, 3D view overlays, status bar |
 | `src/device.rs` | Machine page: connect, jog, run, wizard, camera, gSender, ncSender |
 | `src/sender.rs` | GRBL/FluidNC streaming (own thread per connection), gSender watch |
 | `src/ncsender.rs` | ncSender: WebSocket watch, job upload, start, stop |
 | `src/pathcache.rs` | Toolpaths kept between sessions, keyed by `job_key` |
 | `src/mcp.rs` | MCP tools (`slice` takes `two_sided`, `side_setups`, `ops`, `tabs`...) |
-| others | `home.rs` home screen, `library.rs` materials/tool library window, `settings.rs`, `theme.rs` (colours, painter icons), `view.rs`, `camera.rs`, `space_mouse.rs` |
+| others | `home.rs` home screen, `library.rs` materials/tool library window (and its Read old G-code dialogs), `settings.rs`, `theme.rs` (colours, painter icons, the Saira fonts in `assets/fonts`), `view.rs`, `camera.rs`, `space_mouse.rs` |
 
 Adding a per-job field to `App`: add it to `job_state!` in `jobs.rs` too, or it will be shared by every tab.
 

@@ -19,7 +19,7 @@ pub fn icon_of(k: OpKind) -> Icon {
     }
 }
 
-fn blurb(k: OpKind) -> &'static str {
+pub(crate) fn blurb(k: OpKind) -> &'static str {
     match k {
         OpKind::Face => "Skim the stock flat down to the part's top",
         OpKind::Rough => "Clear material layer by layer, leaving some for a finish",
@@ -204,7 +204,7 @@ impl App {
                         ui.label(op_label(op.kind));
                         egui::ComboBox::from_id_salt(("side tool", i, k)).selected_text(&op.tool).width(140.0).show_ui(ui, |ui| {
                             for t in machine.tools.iter().filter(|t| fits(op.kind, t.kind)) {
-                                changed |= ui.selectable_value(&mut op.tool, t.name.clone(), format!("{} · Ø{:.3}", t.name, t.diameter)).changed();
+                                changed |= ui.selectable_value(&mut op.tool, t.name.clone(), format!("{} · {} mm", t.name, (t.diameter * 1000.0).round() / 1000.0)).changed();
                             }
                         });
                         if theme::icon_button(ui, Icon::Trash, "Delete").clicked() {
@@ -247,17 +247,8 @@ impl App {
         }
     }
 
-    pub(crate) fn operations_ui(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            theme::draw(ui.painter(), Rect::from_min_size(ui.cursor().min + vec2(0.0, 2.0), vec2(18.0, 18.0)), Icon::Pocket, theme::accent());
-            ui.add_space(24.0);
-            ui.heading("Cutting steps");
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if theme::icon_button(ui, Icon::Plus, "Add an operation").clicked() {
-                    self.picker = true;
-                }
-            });
-        });
+    /// One side or both, the side setups, and which way up the part goes.
+    pub(crate) fn sides_ui(&mut self, ui: &mut egui::Ui) {
         // sides: one, or both with the part turned over between them
         ui.horizontal(|ui| {
             let w = (ui.available_width() - 8.0) / 2.0;
@@ -274,6 +265,23 @@ impl App {
         }
         self.setups_ui(ui);
         self.orientation_ui(ui);
+    }
+
+    pub(crate) fn operations_ui(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            theme::draw(ui.painter(), Rect::from_min_size(ui.cursor().min + vec2(0.0, 2.0), vec2(18.0, 18.0)), Icon::Pocket, theme::accent());
+            ui.add_space(24.0);
+            ui.heading("Cutting steps");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if theme::icon_button(ui, Icon::Plus, "Add an operation").clicked() {
+                    self.picker = true;
+                }
+                let can = self.model.is_some() && self.slicing.is_none();
+                if ui.add_enabled(can, egui::Button::new("Suggest steps").small()).on_hover_text("Choose the cutting steps again from the part and this machine's tools").clicked() {
+                    self.auto();
+                }
+            });
+        });
         let tool_names: Vec<String> = self.kit().tools.iter().map(|t| t.name.clone()).collect();
         if tool_names.is_empty() {
             ui.colored_label(theme::warn(), "This machine has no tools yet: add or import some in the tool library.");
@@ -305,28 +313,29 @@ impl App {
                         ui.label(if op.enabled { title } else { title.color(theme::muted()) });
                         let tool = machine.tool(&op.tool);
                         let line = match tool {
-                            Some(t) => format!("{} · Ø{:.3}", t.name, t.diameter),
+                            Some(t) => format!("{} · {} mm", t.name, (t.diameter * 1000.0).round() / 1000.0),
                             None => format!("{} (missing)", op.tool),
                         };
-                        ui.label(egui::RichText::new(line).small().color(if tool.is_some() { theme::muted() } else { theme::err() }));
+                        ui.add(egui::Label::new(egui::RichText::new(line).small().color(if tool.is_some() { theme::muted() } else { theme::err() })).wrap());
                     });
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if theme::icon_button(ui, Icon::Trash, "Delete").clicked() {
-                            remove = Some(i);
-                        }
-                        if theme::icon_button(ui, Icon::Copy, "Duplicate").clicked() {
-                            dup = Some(i);
-                        }
-                        if theme::icon_button(ui, if op.enabled { Icon::Eye } else { Icon::EyeOff }, if op.enabled { "Switch off (kept, not cut)" } else { "Switch on" }).clicked() {
-                            op.enabled = !op.enabled;
-                        }
-                        if i + 1 < n && theme::icon_button(ui, Icon::Down, "Later").clicked() {
-                            down = Some(i);
-                        }
-                        if i > 0 && theme::icon_button(ui, Icon::Up, "Earlier").clicked() {
-                            up = Some(i);
-                        }
-                    });
+                });
+                // the buttons get a row of their own so a narrow list keeps the tool name readable
+                ui.allocate_ui_with_layout(vec2(ui.available_width(), 24.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if theme::icon_button(ui, Icon::Trash, "Delete").clicked() {
+                        remove = Some(i);
+                    }
+                    if theme::icon_button(ui, Icon::Copy, "Duplicate").clicked() {
+                        dup = Some(i);
+                    }
+                    if theme::icon_button(ui, if op.enabled { Icon::Eye } else { Icon::EyeOff }, if op.enabled { "Switch off (kept, not cut)" } else { "Switch on" }).clicked() {
+                        op.enabled = !op.enabled;
+                    }
+                    if i + 1 < n && theme::icon_button(ui, Icon::Down, "Later").clicked() {
+                        down = Some(i);
+                    }
+                    if i > 0 && theme::icon_button(ui, Icon::Up, "Earlier").clicked() {
+                        up = Some(i);
+                    }
                 });
             });
             let click = ui.interact(r.response.rect, egui::Id::unique(("op card", i)), egui::Sense::click());
@@ -459,7 +468,7 @@ impl App {
             });
         });
         if let Some(t) = &tool {
-            ui.weak(format!("{} · Ø{:.3} mm{}", crate::library::kind_name(t.kind).trim_end_matches('s'), t.diameter, t.flute_len.map_or(String::new(), |l| format!(" · cuts {l:.1} mm deep"))));
+            ui.weak(format!("{} · {} mm{}", crate::library::kind_name(t.kind).trim_end_matches('s'), (t.diameter * 1000.0).round() / 1000.0, t.flute_len.map_or(String::new(), |l| format!(" · cuts {l:.1} mm deep"))));
             if !fits(op.kind, t.kind) {
                 ui.colored_label(theme::warn(), format!("{} usually needs a {}.", op_label(op.kind), match op.kind {
                     OpKind::Drill => "drill",

@@ -14,6 +14,8 @@ pub struct Body {
     /// Round holes and countersinks, from the exact faces when the file has them.
     pub holes: Vec<Hole>,
     pub cones: Vec<Cone>,
+    /// Rounded inside corners: part of a round wall, its axis in the open.
+    pub corners: Vec<Hole>,
 }
 
 /// Each body of any model file SlicerCam opens. An STL is one body, without exact faces.
@@ -43,17 +45,17 @@ pub fn load_bodies(path: &Path) -> Result<Vec<Body>, String> {
     };
     if names.len() < 2 {
         let tris = export(&mut s, None)?;
-        let (holes, cones) = match names.first() {
+        let (holes, cones, corners) = match names.first() {
             Some(n) => features(&s.execute("model.faces", &serde_json::json!({"body": n})).unwrap_or_default(), &tris),
-            None => (Vec::new(), Vec::new()),
+            None => Default::default(),
         };
-        return Ok(vec![Body { name: names.into_iter().next().unwrap_or("body".into()), tris, holes, cones }]);
+        return Ok(vec![Body { name: names.into_iter().next().unwrap_or("body".into()), tris, holes, cones, corners }]);
     }
     let mut out = Vec::new();
     for n in names {
         let tris = export(&mut s, Some(&n))?;
-        let (holes, cones) = features(&s.execute("model.faces", &serde_json::json!({"body": &n})).unwrap_or_default(), &tris);
-        out.push(Body { name: n, tris, holes, cones });
+        let (holes, cones, corners) = features(&s.execute("model.faces", &serde_json::json!({"body": &n})).unwrap_or_default(), &tris);
+        out.push(Body { name: n, tris, holes, cones, corners });
     }
     Ok(out)
 }
@@ -61,7 +63,7 @@ pub fn load_bodies(path: &Path) -> Result<Vec<Body>, String> {
 /// Vertical round holes and countersinks among a body's exact faces (`model.faces`). Faces
 /// split in pieces are put back together by axis and radius; a whole round face with no
 /// material on its axis is a hole, one with material there a boss. Depths come from the mesh.
-fn features(faces: &serde_json::Value, tris: &[Tri]) -> (Vec<Hole>, Vec<Cone>) {
+fn features(faces: &serde_json::Value, tris: &[Tri]) -> (Vec<Hole>, Vec<Cone>, Vec<Hole>) {
     let v3 = |v: &serde_json::Value| -> Option<[f64; 3]> { Some([v.get(0)?.as_f64()?, v.get(1)?.as_f64()?, v.get(2)?.as_f64()?]) };
     let key = |x: f64| (x * 100.0).round() as i64;
     let verts = || tris.iter().flatten();
@@ -107,16 +109,16 @@ fn features(faces: &serde_json::Value, tris: &[Tri]) -> (Vec<Hole>, Vec<Cone>) {
             }
         }
     }
-    let mut holes = Vec::new();
+    let (mut holes, mut corners) = (Vec::new(), Vec::new());
     for (at, r, area) in cyl.into_values() {
         let on: Vec<f64> = verts().filter(|p| ((p[0] - at[0]).hypot(p[1] - at[1]) - r).abs() < 0.02_f64.max(0.005 * r)).map(|p| p[2]).collect();
         let (Some(lo), Some(hi)) = (on.iter().copied().reduce(f64::min), on.iter().copied().reduce(f64::max)) else { continue };
         let whole = area >= 0.7 * std::f64::consts::TAU * r * (hi - lo);
-        if hi - lo > 0.05 && whole && !solid_at(at[0], at[1], (lo + hi) / 2.0) {
-            holes.push(Hole { at, d: 2.0 * r, top: hi, bottom: lo });
+        if hi - lo > 0.05 && !solid_at(at[0], at[1], (lo + hi) / 2.0) {
+            (if whole { &mut holes } else { &mut corners }).push(Hole { at, d: 2.0 * r, top: hi, bottom: lo });
         }
     }
-    (holes, cones)
+    (holes, cones, corners)
 }
 
 /// Binary or ASCII STL.
@@ -509,6 +511,27 @@ fn arc(start: [f64; 3], ms: &[Move]) -> Option<(usize, [f64; 2], bool)> {
 mod tests {
     use super::*;
     use crate::cam::{OpKind, ToolKind};
+
+    #[test]
+    fn tells_inside_corners_from_holes() {
+        // a block 0..40 with a 4 mm wide slot along Y at X 18..22: its round faces' axes are in the open
+        let mut tris = crate::cam::box_tris([0.0, 0.0, 0.0], [18.0, 40.0, 10.0]);
+        tris.extend(crate::cam::box_tris([22.0, 0.0, 0.0], [40.0, 40.0, 10.0]));
+        let ring = |at: [f64; 2], r: f64| (0..36).flat_map(move |k| [0.0, 10.0].map(|z| [at[0] + r * (k as f64 * 10f64.to_radians()).cos(), at[1] + r * (k as f64 * 10f64.to_radians()).sin(), z])).collect::<Vec<_>>();
+        // their vertices, so the heights are found
+        for p in ring([20.0, 5.0], 2.0).into_iter().chain(ring([20.0, 30.0], 3.0)).chain(ring([5.0, 5.0], 1.0)) {
+            tris.push([p, p, p]);
+        }
+        let faces = serde_json::json!({"faces": [
+            {"area": 0.25 * std::f64::consts::TAU * 2.0 * 10.0, "cylinder": {"origin": [20.0, 5.0, 0.0], "axis": [0.0, 0.0, 1.0], "radius": 2.0}},
+            {"area": std::f64::consts::TAU * 3.0 * 10.0, "cylinder": {"origin": [20.0, 30.0, 0.0], "axis": [0.0, 0.0, 1.0], "radius": 3.0}},
+            {"area": 0.25 * std::f64::consts::TAU * 1.0 * 10.0, "cylinder": {"origin": [5.0, 5.0, 0.0], "axis": [0.0, 0.0, 1.0], "radius": 1.0}},
+        ]});
+        let (holes, _, corners) = features(&faces, &tris);
+        assert_eq!(holes.iter().map(|h| h.d).collect::<Vec<_>>(), vec![6.0]);
+        // the rounded edge inside the solid block at (5, 5) is an outside round, not a corner
+        assert_eq!(corners.iter().map(|c| c.d).collect::<Vec<_>>(), vec![4.0]);
+    }
 
     #[test]
     fn stl_and_post() {

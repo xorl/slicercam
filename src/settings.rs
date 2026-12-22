@@ -1,6 +1,6 @@
 //! The Settings page: the app's own settings, apart from any job, machine or tool.
 
-use crate::{App, theme};
+use crate::{AfterMake, App, theme};
 
 impl App {
     pub(crate) fn settings_page(&mut self, ui: &mut egui::Ui) {
@@ -16,6 +16,16 @@ impl App {
 
                         theme::section(ui, "Look");
                         self.theme_list(ui);
+
+                        theme::section(ui, "Making paths");
+                        ui.small("Once Make paths has chosen the cutting steps:");
+                        let was = self.settings.after_make;
+                        ui.radio_value(&mut self.settings.after_make, AfterMake::Setup, "Stop at Setup, to check the stock, the holding and the zero");
+                        ui.radio_value(&mut self.settings.after_make, AfterMake::Ask, "Ask each time");
+                        ui.radio_value(&mut self.settings.after_make, AfterMake::Paths, "Make the toolpaths and show them");
+                        if self.settings.after_make != was {
+                            self.save_settings();
+                        }
 
                         theme::section(ui, "Saving");
                         let mut on = !self.settings.autosave_off;
