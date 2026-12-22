@@ -56,7 +56,24 @@ pub struct Tool {
     pub cutting: Vec<Cutting>,
 }
 
+/// Degrees from horizontal roughing spirals in at when the tool cuts at its centre and its data
+/// gives no ramp angle: about 8% of the diameter down each turn of the helix.
+pub const ROUGH_RAMP: f64 = 3.0;
+
 impl Tool {
+    /// The stepover `op` takes when it sets none itself: its cutting data's. Roughing never takes
+    /// more than half the tool, and 40% of it when the data gives none.
+    pub fn stepover_for(&self, op: OpKind, row: Option<&Cutting>) -> Option<f64> {
+        let given = row.and_then(|r| r.stepover);
+        if op == OpKind::Rough { Some(given.unwrap_or(0.4 * self.diameter).min(0.5 * self.diameter)) } else { given }
+    }
+
+    /// The angle `op` goes into material at: its cutting data's, or for roughing with a tool that
+    /// cuts at its centre, [`ROUGH_RAMP`].
+    pub fn ramp_for(&self, op: OpKind, row: Option<&Cutting>) -> Option<f64> {
+        row.and_then(|r| r.ramp_angle).or((op == OpKind::Rough && self.center_cutting == Some(true)).then_some(ROUGH_RAMP))
+    }
+
     /// The row for `material` and `op`: the material's own before the any-material rows, and
     /// within those, the operation's own, then its kin's (facing cuts at roughing data, a
     /// waterline at finishing data), then a row for any operation.
@@ -250,7 +267,7 @@ pub fn resolve(m: &Machine, material: &str, ops: &[Op]) -> Result<Vec<Pass>, Str
                 angle: tool.angle,
                 tip_d: tool.tip_d.unwrap_or(0.0),
                 center_cutting: matches!(tool.kind, ToolKind::Drill | ToolKind::Chamfer) || tool.center_cutting == Some(true),
-                ramp_angle: row.and_then(|r| r.ramp_angle),
+                ramp_angle: tool.ramp_for(op.kind, row),
                 shallow_only: op.shallow_only && op.kind == OpKind::Finish,
                 rings: op.rings && op.kind == OpKind::Rough,
                 rows: op.rows,
@@ -261,7 +278,7 @@ pub fn resolve(m: &Machine, material: &str, ops: &[Op]) -> Result<Vec<Pass>, Str
                     // rows a ball leaves ridges h high between: 2 sqrt(h (d - h)) apart
                     2.0 * (h * (tool.diameter - h)).sqrt()
                 } else {
-                    need(op.stepover, row.and_then(|r| r.stepover), "stepover")?
+                    need(op.stepover, tool.stepover_for(op.kind, row), "stepover")?
                 },
                 leave: if matches!(op.kind, OpKind::Rough | OpKind::Face) { op.leave } else { 0.0 },
                 feed: need(op.feed, row.map(|r| r.feed), "feed")?,
@@ -292,7 +309,7 @@ fn ready<'a>(m: &Machine, material: &str, depth: f64, t: &'a Tool, op: OpKind, s
     let r = t.cutting_for(material, op)?;
     let enters = matches!(t.kind, ToolKind::Drill | ToolKind::Chamfer) || t.center_cutting == Some(true) || r.ramp_angle.is_some();
     let fits = t.flute_len.is_none_or(|l| l >= depth);
-    let full = r.feed > 0.0 && r.rpm > 0.0 && r.rpm <= m.max_rpm && r.plunge.is_some() && r.step_down.is_some() && (!stepover || r.stepover.is_some());
+    let full = r.feed > 0.0 && r.rpm > 0.0 && r.rpm <= m.max_rpm && r.plunge.is_some() && r.step_down.is_some() && (!stepover || t.stepover_for(op, Some(r)).is_some());
     (enters && fits && full && t.diameter > 0.0).then_some(r)
 }
 
@@ -373,7 +390,7 @@ pub fn auto_ops(m: &Machine, material: &str, part: &[Tri], avoid: &[Tri], setup:
     let flats = by_size(m.tools.iter().filter(|t| t.kind == ToolKind::Flat && ready(t, OpKind::Rough, true).is_some()).collect());
     let Some(&big) = flats.first() else {
         return Err(format!(
-            "no flat end mill on {} has complete roughing data for {material} (feed, plunge, rpm, step-down, stepover; centre cutting or a ramp angle) and reaches {depth:.1} mm deep",
+            "no flat end mill on {} has complete roughing data for {material} (feed, plunge, rpm, step-down; centre cutting or a ramp angle) and reaches {depth:.1} mm deep",
             m.name
         ));
     };
@@ -1084,6 +1101,14 @@ mod tests {
         let cut = [op(OpKind::Contour, "6mm"), op(OpKind::Rough, "6mm"), op(OpKind::Rough, "3mm")];
         let got: Vec<_> = resolve(&m, "oak", &cut).unwrap().iter().map(|p| (p.op, p.tool_no)).collect();
         assert_eq!(got, [(OpKind::Rough, 1), (OpKind::Rough, 2), (OpKind::Contour, 1)]);
+        // roughing takes half the tool at most, 40% when the data says nothing, and spirals in; a
+        // stepover set on the step itself stands, and finishing still needs its own
+        assert_eq!((p[2].stepover, p[2].ramp_angle, p[1].ramp_angle), (1.5, Some(ROUGH_RAMP), None));
+        let mut bare = m.clone();
+        bare.tools[0].cutting.iter_mut().for_each(|c| c.stepover = None);
+        assert!((resolve(&bare, "oak", &ops[..1]).unwrap()[0].stepover - 2.4).abs() < 1e-9);
+        assert!(resolve(&bare, "oak", &ops[2..]).is_err());
+        assert_eq!(resolve(&m, "oak", &[Op { stepover: Some(4.0), ..op(OpKind::Rough, "6mm") }]).unwrap()[0].stepover, 4.0);
         let e = resolve(&m, "aluminium", &ops).unwrap_err();
         assert!(e.contains("no step-down"), "{e}");
         m.max_rpm = 12000.0;

@@ -4,7 +4,8 @@
 //! - each pass cuts only where material is left (rest machining);
 //! - the tool rapids down to just above that material, and hops over it between regions
 //!   instead of going all the way up to safe Z;
-//! - it enters material by plunging only if it cuts at its centre, and ramps in otherwise;
+//! - roughing enters material down a helix where one fits, else a ramp; other passes plunge if
+//!   the tool cuts at its centre, and ramp in otherwise;
 //! - each layer's regions are cut in nearest-neighbour order, linked without lifting where the
 //!   way between them is clear;
 //! - roughing goes round in rings a stepover apart, from outside in towards the walls, climb
@@ -542,7 +543,7 @@ impl Path {
 
     /// Get to the start of `route` (cut points, tip heights) and into the material there:
     /// up from where the tool is to clear what lies between, across, rapid down to just above
-    /// the material, then plunge or ramp in. False if it cannot get in (a tool that may not
+    /// the material, then spiral, ramp or plunge in. False if it cannot get in (a tool that may not
     /// plunge, with no room to ramp).
     fn enter(&mut self, c: &Ctx, route: &[[f64; 3]], layer: u32) -> bool {
         let p = route[0];
@@ -550,25 +551,46 @@ impl Path {
         let material = c.cutter.z(c.stock, p[0], p[1]);
         let above = material.max(p[2]) + CLEARANCE;
         let in_air = material <= p[2] + 1e-3;
-        let ramp = if in_air || c.pass.center_cutting { None } else { Some(ramp_down(c, route, above)) };
-        if let Some(None) = ramp {
-            // No room to ramp along the way: spiral down on the spot, or drop into cleared space
-            // beside it and feed in from the side.
-            if let Some(h) = helix_down(c, p, above) {
-                self.enter(c, &h[..1], layer);
+        // Roughing spirals in wherever a helix fits, whatever the tool; other passes ramp along the
+        // way, and only with a tool that may not plunge.
+        let rough = c.pass.op == OpKind::Rough && c.pass.ramp_angle.is_some();
+        let mut ramp = None;
+        if !in_air && (rough || !c.pass.center_cutting) {
+            if !rough {
+                ramp = ramp_down(c, route, above);
+            }
+            if ramp.is_none()
+                && let Some(h) = helix_down(c, p, above)
+            {
+                if !self.enter(c, &h[..1], layer) {
+                    return false;
+                }
+                // roughing: buried full width all the way down, so at the slowest eased feed
+                self.feed = if rough { 0.6 } else { 1.0 };
                 h[1..].iter().for_each(|&q| self.push(false, q, layer, n));
                 self.push(false, p, layer, n);
+                self.feed = 1.0;
                 return true;
             }
-            let Some(q) = side_in(c, p) else { return false };
-            if !self.enter(c, &[q], layer) {
-                return false;
+            if rough {
+                ramp = ramp_down(c, route, above);
             }
-            self.push(false, p, layer, n);
-            return true;
+            if ramp.is_none() {
+                // No room for either: drop into cleared space beside it and feed in from the side.
+                if let Some(q) = side_in(c, p) {
+                    if !self.enter(c, &[q], layer) {
+                        return false;
+                    }
+                    self.push(false, p, layer, n);
+                    return true;
+                }
+                if !c.pass.center_cutting {
+                    return false;
+                }
+            }
         }
         // Where the rapid goes: the top of the ramp, which can be along the route from p.
-        let start = ramp.as_ref().and_then(|r| r.as_ref()).map_or(p, |r| r[0]);
+        let start = ramp.as_ref().map_or(p, |r| r[0]);
         // Down to just above the material there, rapid; any of the ramp still in material is fed.
         let above_start = above.max(c.cutter.z(c.stock, start[0], start[1]) + CLEARANCE);
         // Over the top of whatever lies between here and there, or safe Z from nowhere. Measured
@@ -588,8 +610,8 @@ impl Path {
             self.push(false, [start[0], start[1], start[2].max(above)], layer, n);
         }
         match ramp {
-            Some(Some(r)) => r.into_iter().skip(1).for_each(|q| self.push(false, q, layer, n)),
-            _ => self.push(false, p, layer, n),
+            Some(r) => r.into_iter().skip(1).for_each(|q| self.push(false, q, layer, n)),
+            None => self.push(false, p, layer, n),
         }
         true
     }
@@ -618,14 +640,14 @@ fn helix_down(c: &Ctx, p: [f64; 3], from_z: f64) -> Option<Vec<[f64; 3]>> {
         })
         .find(fits)?;
     let per = round.len() - 1;
-    let drop = std::f64::consts::TAU * rho * angle.tan() / per as f64;
     // built from the bottom up, so it ends exactly on p (round[0] is p)
     let mut up = Vec::new();
     let (mut z, mut i) = (p[2], 0usize);
     while z < from_z {
         up.push([round[i % per][0], round[i % per][1], z]);
-        z += drop;
+        let from = round[i % per];
         i += per - 1; // backwards round the circle
+        z += dist2([from[0], from[1]], round[i % per]).sqrt() * angle.tan();
         if up.len() > 200_000 {
             return None;
         }
@@ -2463,7 +2485,7 @@ pub(crate) mod tests {
             }
         }
         let stock = stock.with(&obstacles);
-        let p = Pass { center_cutting: false, ramp_angle: Some(3.0), ..pass(OpKind::Rough, 3.175, 1.27, 0.0) };
+        let p = Pass { center_cutting: false, ramp_angle: Some(3.0), ..pass(OpKind::Finish, 3.175, 1.27, 0.0) };
         let cutter = Cutter::new(p.tool, p.d, res);
         let c = Ctx { obstacles: &obstacles, stock: &stock, cutter: &cutter, pass: &p, n: 0, safe: 5.0, res };
         // the tool down at Z -9 left of the post; the run along Y 55 starts at its near end,
@@ -2531,6 +2553,36 @@ pub(crate) mod tests {
         assert!(moves.iter().any(|m| m.p[2] < -3.9), "never got down");
         let no_angle = Pass { ramp_angle: None, ..p };
         assert!(plan(&[], &[], &setup, &[no_angle]).is_err());
+    }
+
+    /// Roughing a closed pocket spirals in, even with a tool that may plunge, and keeps off the
+    /// walls; in a slot too narrow for the helix it ramps along instead.
+    #[test]
+    fn roughing_spirals_in() {
+        for (w, spirals) in [(20.0, true), (7.6, false)] {
+            let (y0, y1) = (15.0 - w / 2.0, 15.0 + w / 2.0);
+            let boxes = [([0.0, 0.0, -4.0], [30.0, y0, 0.0]), ([0.0, y1, -4.0], [30.0, 30.0, 0.0]), ([0.0, y0, -4.0], [5.0, y1, 0.0]), ([25.0, y0, -4.0], [30.0, y1, 0.0])];
+            let tris: Vec<Tri> = boxes.iter().flat_map(|(a, b)| box_tris(*a, *b)).collect();
+            let setup = Setup { stock: [30.0, 30.0, 4.0], floor: -4.0, safe_z: 5.0, res: 0.2, ..Default::default() };
+            for rings in [true, false] {
+                let p = Pass { rings, ramp_angle: Some(3.0), ..pass(OpKind::Rough, 6.0, 2.4, 0.0) };
+                let moves = plan(&tris, &[], &setup, std::slice::from_ref(&p)).unwrap().moves;
+                let (mut low, mut turned) = (0.0f64, false);
+                for m in moves.windows(2).filter(|m| !m[1].rapid) {
+                    let (a, b) = (m[0].p, m[1].p);
+                    let run = ((b[0] - a[0]).powi(2) + (b[1] - a[1]).powi(2)).sqrt();
+                    // straight down only through what is already cut
+                    assert!(b[2] >= a[2] - 1e-9 || b[2] >= low - 1e-9 || (a[2] - b[2]) / run.max(1e-9) <= 3.0f64.to_radians().tan() + 1e-6, "too steep {a:?} -> {b:?}");
+                    turned |= b[2] < a[2] - 1e-9 && (b[0] - a[0]).abs() > 1e-3 && (b[1] - a[1]).abs() > 1e-3;
+                    low = low.min(b[2]);
+                    if b[2] < -1e-6 {
+                        assert!(b[0] >= 8.0 - 0.2 && b[0] <= 22.0 + 0.2 && b[1] >= y0 + 3.0 - 0.2 && b[1] <= y1 - 3.0 + 0.2, "into a wall at {b:?}");
+                    }
+                }
+                assert!((low + 4.0).abs() < 1e-9, "width {w}, rings {rings}: stopped at {low}");
+                assert!(turned || !spirals, "width {w}, rings {rings}: no helix");
+            }
+        }
     }
 
     /// Rapids stop just above the material rather than feeding all the way from safe Z, and an
